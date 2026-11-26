@@ -1,7 +1,7 @@
 # Live acceptance
 
-The five checks that need a real meeting (or a locked desktop), with the exact commands and the output that proves
-each one. Everything else is covered by `python -m unittest discover -s tests -t .` (341 tests).
+The six checks that need a real meeting (or a locked desktop), with the exact commands and the output that proves
+each one. Everything else is covered by `python -m unittest discover -s tests -t .`
 
 Preconditions: OBS Studio running with the WebSocket server enabled (port 4455), the Zoom desktop client signed in,
 and a meeting you can host or join (passcode/disclaimer allowed — the point is that the dialogs appear).
@@ -61,6 +61,14 @@ Lock Windows (`Win+L`) before a scheduled start, leave it locked past the start 
 line ("the Windows session is locked"), no file, and the entry still `pending`. Unlock; the entry records within
 `--max-late` (600 s) if you unlock in time.
 
+## 6. Chat panel + transcript
+
+Join a meeting without opening the chat by hand. Expect in the log:
+`clicking 'Chat' … to open the chat panel`, then `chat click verified`; the panel open and staying at the newest
+message; and a message in `<recordings folder>\<stamp>_chat.txt`. A second meeting whose chat is already open must
+produce **no** open click. If the log says `chat: no chat panel …` or `does not show its composer`, run
+`main.py inspect --url …` in that meeting and put the real labels into `rules.json` → `"chat"`.
+
 ## Record the result
 
-Paste the five outputs into `TODO.md`, tick the items, and delete this file if it has served its purpose.
+Paste the six outputs into `TODO.md`, tick the items, and delete this file if it has served its purpose.

@@ -18,9 +18,11 @@ import threading
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Sequence
 
+import chat
 import dialogs
 import ocr
 import window_manager
@@ -49,6 +51,8 @@ class Stats:
     alerts: int = 0
     typed: int = 0
     skipped: int = 0
+    chat_lines: int = 0
+    chat_clicks: int = 0
 
 
 @dataclass
@@ -83,6 +87,9 @@ class DialogWatcher:
     clear: Callable[[], None] = window_manager.clear_field
     windows: Callable[[str], list[window_manager.WindowInfo]] = window_manager.iter_windows
     sleep: Callable[[float], None] = time.sleep
+    # In-meeting chat: None disables it (probe, tests). The session enables it with rules.json -> "chat".
+    chat_config: chat.ChatConfig | None = None
+    chat_log: chat.ChatLog | None = None
     stats: Stats = field(default_factory=Stats)
     logbook: dialogs.ClickLog = field(default_factory=dialogs.ClickLog)
     alerts: list[WatcherAlert] = field(default_factory=list)
@@ -98,6 +105,13 @@ class DialogWatcher:
     _alerted: dict[int, str] = field(default_factory=dict, repr=False)
     _typed: dict[int, int] = field(default_factory=dict, repr=False)
     _email_warned: bool = field(default=False, repr=False)
+    _chat_opens: int = field(default=0, repr=False)
+    _chat_closed_warned: bool = field(default=False, repr=False)
+    # A click that was verified as opening the panel: a later frame with an unreadable composer must not toggle it.
+    _chat_opened: bool = field(default=False, repr=False)
+    _chat_write_warned: bool = field(default=False, repr=False)
+    # hwnd -> signature whose "new messages" indicator was already clicked, so a misread label cannot loop.
+    _chat_scroll_seen: dict[int, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.rules is None:
@@ -149,7 +163,7 @@ class DialogWatcher:
                 self._maybe_alert(window, signature, words, now, capture)
             else:
                 self._unmatched.pop(window.hwnd, None)
-            return 0
+            return self._chat(window, words, capture, signature, scope)
 
         if self.dry_run:
             log.info(
@@ -204,6 +218,107 @@ class DialogWatcher:
         after = dialogs.signature(self.read_words(capture.image)) or f"blank {capture.image.size}"
         self._shot_hwnd(hwnd, "after", capture.image)
         return after != before
+
+    # -- in-meeting chat ----------------------------------------------------
+    def _chat(
+        self,
+        window: window_manager.WindowInfo,
+        words: Sequence[ocr.Word],
+        capture: win_capture.Capture,
+        signature: str,
+        scope: str,
+    ) -> int:
+        """Transcribe the chat pane, open it once if closed, follow it when Zoom stops auto-scrolling.
+
+        Labels come from the frame; nothing is clicked unless `chat.decide` returned a word box. The transcript is
+        written even in dry-run (it is a read, not an effect) but never on a window that is not a meeting.
+        """
+        if scope != "meeting" or self.chat_config is None or not self.chat_config.enabled:
+            return 0
+        decision = chat.decide(words, capture.image.size, self.chat_config)
+        if decision.lines and self.chat_log is not None:
+            try:
+                written = self.chat_log.record(decision.lines, datetime.now())
+            except OSError as exc:
+                if not self._chat_write_warned:
+                    self._chat_write_warned = True
+                    log.warning("chat: cannot write %s: %s", self.chat_log.path, exc)
+            else:
+                if written:
+                    self.stats.chat_lines += written
+                    log.info("chat: %d new line(s) -> %s", written, self.chat_log.path)
+
+        target = decision.scroll_target
+        reason = "follow the newest message"
+        if target is None and decision.state == chat.CLOSED:
+            if self._chat_opened:
+                if not self._chat_closed_warned:
+                    self._chat_closed_warned = True
+                    log.warning(
+                        "chat: the panel was opened and verified, but this frame does not show its composer; "
+                        "leaving it alone (labels: rules.json -> chat.composer_labels)",
+                    )
+                return 0
+            if self._chat_opens >= self.chat_config.max_opens:
+                if not self._chat_closed_warned:
+                    self._chat_closed_warned = True
+                    log.warning(
+                        "chat: no chat panel in %s after %d open attempt(s); the recording will not show the "
+                        "chat (labels: rules.json -> chat.open_labels)",
+                        window.cls,
+                        self._chat_opens,
+                    )
+                return 0
+            target = decision.open_target
+            reason = "open the chat panel"
+        if target is None:
+            return 0
+        deny = {dialogs.normalize(item) for item in (self.rules.deny if self.rules else ())}
+        if dialogs.normalize(target.label) in deny:
+            log.error("chat: %r is on the denylist; not clicking", target.label)
+            return 0
+        if target is decision.scroll_target:
+            # One attempt per unchanged view: if the click missed, the next poll sees the same signature and must
+            # not click again. A real new message changes the signature and is allowed through.
+            if self._chat_scroll_seen.get(window.hwnd) == signature:
+                return 0
+            self._chat_scroll_seen[window.hwnd] = signature
+        if self.dry_run:
+            log.info(
+                "dry-run: would click %r in %s (%r) at %s to %s",
+                target.label,
+                window.cls,
+                window.title,
+                capture.to_screen(target.x, target.y),
+                reason,
+            )
+            self.stats.skipped += 1
+            return 0
+
+        x, y = capture.to_screen(target.x, target.y)
+        self._shot(window, "before", capture.image)
+        self.focus(window.hwnd)
+        self.sleep(0.08)
+        log.info(
+            "clicking %r in %s (%r) at (%d, %d) to %s",
+            target.label,
+            window.cls,
+            window.title,
+            x,
+            y,
+            reason,
+        )
+        self.click(x, y)
+        self.stats.chat_clicks += 1
+        if target is decision.open_target:
+            self._chat_opens += 1
+        if self._verify(window.hwnd, signature):
+            log.info("chat click verified: %s changed", window.cls)
+            if target is decision.open_target:
+                self._chat_opened = True
+        else:
+            log.warning("chat click NOT verified: %s still shows the same text", window.cls)
+        return 1
 
     # -- prejoin form -------------------------------------------------------
     def _fill_prejoin(
@@ -409,5 +524,7 @@ class DialogWatcher:
             "unverified": self.stats.unverified,
             "alerts": self.stats.alerts,
             "skipped": self.stats.skipped,
+            "chat_lines": self.stats.chat_lines,
+            "chat_clicks": self.stats.chat_clicks,
             "clicked_labels": [c.label for c in self.logbook.clicks],
         }

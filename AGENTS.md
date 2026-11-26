@@ -74,6 +74,9 @@ the road.
 - `Zoom.exe` outlives the meeting — stop on the meeting **HWND**, never on process exit.
 - OBS: `StartRecord`/`StopRecord` must be confirmed by polling state; `StopRecord`'s `outputPath` can arrive via
   the `RecordStateChanged` event, not the response.
+- Zoom's toolbar **Chat button is a toggle**, and the word can also occur in a chat message. Open it only from
+  the OCR word inside the toolbar band, never twice, and never again after a verified open whose composer OCR
+  later loses (`watcher._chat_opened`) — a second click closes the panel the recording needs.
 - A `DialogWatcher`'s callables default to the **real** ones (`window_manager.type_text` → `keybd_event`,
   `clear_field`, `click_at`). A harness that injects only some of them types into whatever window has focus on the
   developer's desktop — measured 2026-11-20 as `me@example.comme@example.com…` in a live field. `tests/test_watcher.py`
@@ -103,6 +106,7 @@ the road.
 | `postprocess.py` | remux, rename, `ffprobe` verification |
 | `report.py` | per-run HTML report: record + screenshots → one self-contained file (pure) |
 | `teach.py` | teach mode: unmatched-dialog screenshots → validated `rules.json` rule (pure) |
+| `chat.py` | in-meeting chat: panel state, located open/scroll clicks, OCR transcript (pure) |
 | `rules.json` | dialog labels and limits (data, not code) |
 | `setup.bat` | one-shot per machine: venv, requirements, logon task + watchdog (idempotent, needs the user's terminal) |
 | `doctor.bat` | read-only health screen: runner, OBS, OCR, tasks, last runs, newest files |

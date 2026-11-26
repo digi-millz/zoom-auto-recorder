@@ -8,24 +8,32 @@ Windows only — it drives the Win32 window APIs and the Zoom desktop app.
 
 ```
 zoom-auto-recorder/
-├── main.py              # Entry point (python main.py record ...)
-├── cli.py               # Click command, orchestration, exit codes, cleanup
-├── scheduler.py         # datetime maths + live countdown
-├── window_manager.py    # Win32 window discovery / maximise, zoommtg:// launch
-├── obs_controller.py    # OBS WebSocket v5 control + standalone launch fallback
-├── store.py             # JSON schedule, recurrence roll-forward, lock, stop marker
-├── webui.py             # localhost JSON API + runner control (token-guarded)
-├── ui.html              # calendar page (no external assets)
-├── ics.py               # minimal .ics -> schedule importer
-├── report.py            # per-run HTML report (record + screenshots, self-contained)
-├── requirements.txt
-├── tests/               # unittest suite (no Zoom/OBS required)
-└── README.md
+├── main.py, cli.py        # entry point; commands, runner, session flow, exit codes
+├── store.py               # schedule.json (entries + settings), roll-forward, lock, stop marker
+├── scheduler.py           # date parsing, countdown
+├── recurrence.py          # RRULE + timezone maths (the only place occurrences are computed)
+├── window_manager.py      # zoommtg launch, window discovery/selection, clicks, typing
+├── obs_controller.py      # obs-websocket v5 client, record control, crash-marker guard
+├── scene.py               # OBS scene: window capture, per-process audio, mic policy
+├── postprocess.py         # remux, rename, ffprobe verification
+├── watcher.py, dialogs.py, chat.py # dialog + chat loop; rule matching; panel state and transcript
+├── ocr.py, win_capture.py # Windows OCR words and boxes; window frames, black-frame check
+├── rules.json             # dialog labels and limits (data, not code)
+├── webui.py, ui.html      # localhost calendar/control panel (token-guarded, single instance)
+├── notify.py, invite.py   # webhook; pasted-invitation parsing and meeting identity
+├── ics.py, report.py      # .ics import; per-run HTML report
+├── teach.py, defaults.py  # teach mode; values shared by CLI, UI and runner
+├── zoom_account.py        # reads the Zoom email from the client's own config
+├── setup.bat, doctor.bat  # one-shot install; read-only health screen
+├── assets/, tools/        # shortcut icon; the script that draws it
+├── requirements.txt, pyproject.toml
+├── docs/, tests/
+└── MACHINE.md             # per-machine facts, gitignored (see AGENTS.md)
 ```
 
 ## Requirements
 
-- Windows 10/11, Python 3.10+
+- Windows 10/11, Python 3.13 (`setup.bat` builds the venv with `py -3.13`)
 - Zoom desktop client, installed and **signed in**
 - OBS Studio 28+ (ships obs-websocket 5.x). No scene to build: the recorder creates the Zoom-window capture and
   the per-process audio source itself and makes that scene live before every recording.
@@ -113,11 +121,16 @@ re-arms the event after each recording (weekdays skips Saturday/Sunday).
   "entries": [
     {
       "id": "4bfaf89e",
-      "url": "https://us06web.zoom.us/j/85091120436",
+      "url": "https://us06web.zoom.us/j/85091120436?pwd=abc",
       "start": "2026-11-09 10:00",
+      "tz": "America/New_York",
+      "rrule": "FREQ=WEEKLY;BYDAY=MO",
+      "anchor": "2026-11-09 10:00",
+      "repeat": null,
       "output_dir": null,
       "note": "standup",
-      "repeat": "weekly",
+      "email": null,
+      "mic": false,
       "status": "pending",
       "created": "2026-11-09 09:00:00",
       "last_exit_code": null,
@@ -126,6 +139,10 @@ re-arms the event after each recording (weekdays skips Saturday/Sunday).
   ]
 }
 ```
+
+The `rrule`/`tz`/`anchor` fields carry the recurrence; `repeat` is the legacy alias older schedules use, and
+unknown keys are ignored on load. Global defaults live beside the entries as `settings.output_dir`,
+`settings.email`, `settings.notify_url` and `settings.calendar_url`.
 
 Runner semantics:
 
@@ -267,7 +284,7 @@ does it when nobody is looking.
 
 Every session — runner or single-shot `record` — appends one JSON line to
 `logs/runs.jsonl` next to `schedule.json` (`ts`, `entry`, `meeting`, `scheduled`,
-`status`, `exit_code`, `seconds`, `path`, `detail`, `report`). A failed append is a logged
+`status`, `exit_code`, `seconds`, `path`, `detail`, `report`, `chat`). A failed append is a logged
 warning, never a failed recording. A damaged line is skipped on read.
 
 When the session took screenshots (dialog handling), the same run also writes
@@ -338,6 +355,21 @@ fails — and Google refreshes the feed with some delay.
    directory is restored, the socket is closed, and the file path reported by
    OBS (`RecordStateChanged`) is logged.
 
+### Chat in the recording
+
+The in-meeting chat is opened once by clicking the **located** "Chat" label in the meeting toolbar (`chat.py`) —
+never a keyboard shortcut, never a window fraction. Zoom scrolls the panel by itself while it is pinned at the
+bottom; when it is not, Zoom's "new messages" indicator is clicked by label. That is the whole mechanism: Zoom
+has no chat API, so this is OCR plus a verified click. A click that was verified as opening the panel is never
+repeated, so an unreadable composer cannot toggle it shut; if the panel never appears within `max_opens`, one
+warning is logged and the recording continues without it.
+
+Every visible line inside the panel is also appended to `<output-dir>/<stamp>_chat.txt`, timestamped with when it
+first appeared; the run record carries the path as `chat` and `runs` prints it. It is best effort by nature: a
+message that scrolls off between two 700 ms polls is not transcribed, and OCR errors are copied verbatim. Labels
+and bands live under `"chat"` in `rules.json`; `"enabled": false` turns it off. A layout whose labels differ
+classifies as unknown → **no click**, one warning.
+
 ### Why the window handle and not the process
 
 `Zoom.exe` keeps running after a meeting ends (tray icon, home window), so
@@ -379,7 +411,7 @@ and restores the previous value on exit.
 | 3 | OBS unreachable / authentication failed / OBS not found |
 | 4 | no Zoom meeting window within `--join-timeout` |
 | 5 | `StartRecord` was rejected or never confirmed |
-| 6 | WebSocket lost during recording (check OBS; the file may still exist) |
+| 6 | OBS's socket dropped during recording. A single-shot `record` exits; the runner relaunches OBS and resumes into a "part 2", and the mkv written so far is playable |
 | 7 | no recording file was found or it is empty (check OBS/log) |
 | 8 | not enough free disk space (`--min-free-gb`) |
 | 9 | the Windows session is locked — the capture would be black; the entry stays pending |
@@ -430,8 +462,8 @@ Run these once on the target machine; they cannot be automated here.
    file plays.
 7. Start a recording manually in OBS, run the tool → it exits 1 without
    touching the existing recording.
-8. Kill OBS mid-recording → the tool exits 6 and says the recording may still
-   exist.
+8. Kill OBS mid-recording → a single-shot `record` exits 6 and says the recording may still exist; the runner
+   relaunches OBS, resumes into `… (part 2)`, and both files play.
 9. Ctrl+C during recording stops it; with `--keep-recording-on-interrupt` it does
    not.
 
@@ -470,7 +502,11 @@ Run these once on the target machine; they cannot be automated here.
 - If OBS dies (or its socket drops) mid-meeting, the recorder relaunches OBS, keeps the finished part and resumes
   into a `…-part-2` file — up to two resumes per meeting. A part shorter than OBS's first flushed frame is
   discarded rather than left as a 0-byte file.
-- `.ics` import still flattens complex RRULEs (`BYDAY=MO,WE`, `COUNT`, `UNTIL`) to `weekly`; edit the entry
-  afterwards, or add it with `--rrule`.
+- `.ics` import keeps `FREQ`, `INTERVAL`, `BYDAY`, `UNTIL`, `COUNT` and `TZID`. A rule it cannot express
+  (`BYMONTHDAY`, `WKST`, …) imports as a single occurrence and is logged; edit the entry afterwards, or add it with
+  `--rrule`.
+- Chat capture is OCR: the panel is opened, followed and transcribed from screen text. A message that leaves the
+  pane between two polls is missing from the sidecar, and an unrecognised layout is left alone (warning) rather
+  than clicked.
 - The GUI is a localhost control panel with a per-launch token, not a multi-user service; do not bind it to a
   public interface.

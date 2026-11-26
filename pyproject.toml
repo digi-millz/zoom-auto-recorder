@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "zoom-auto-recorder"
 version = "0.2.0"
 description = "Schedule Zoom meetings and record them with OBS Studio until the meeting closes."
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 # Mirrors requirements.txt: recurrence imports dateutil, the watcher needs Pillow, and the OCR ladder is not
 # optional (without it no dialog label is ever read). An install missing any of these is broken, not degraded.
 dependencies = [

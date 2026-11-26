@@ -7,9 +7,11 @@ unhandled.
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 
+import chat
 import dialogs
 from ocr import Word
 from watcher import DialogWatcher
@@ -271,6 +273,85 @@ class PrejoinEmailTests(unittest.TestCase):
         _desktop, watcher = self._watcher([word("me@example.com", 60, 120, 1)])
         watcher.poll_once()
         self.assertEqual(watcher.stats.typed, 1)
+
+class ChatPanelTests(unittest.TestCase):
+    """The chat half of the meeting window: open it once, transcribe it, never toggle it shut again."""
+
+    MEETING = window(cls="ConfMultiTabContentWndClass", title="Weekly sync")
+    CLOSED = [word("Alice", 100, 200, 0), word("Chat", 400, 560, 1)]
+    OPEN = [
+        word("Chat", 620, 40, 0),
+        word("Alice", 620, 100, 1),
+        word("10:41", 760, 100, 1),
+        word("Everyone", 620, 540, 2),
+        word("Type", 700, 540, 2),
+        word("a", 760, 540, 2),
+        word("message", 790, 540, 2),
+        word("here", 880, 540, 2),
+    ]
+
+    def _watcher(self, desktop, log=None, **kwargs):
+        desktop.windows = [self.MEETING]
+        return make_watcher(
+            desktop,
+            chat_config=chat.ChatConfig(**kwargs),
+            chat_log=log,
+        )
+
+    def test_a_closed_panel_is_opened_by_the_located_toolbar_label(self) -> None:
+        desktop = FakeDesktop([self.CLOSED, self.OPEN, self.OPEN])
+        watcher = self._watcher(desktop)
+        self.assertEqual(watcher.poll_once(), 1)
+        # frame centre of "Chat" (460, 575) plus the capture origin (100, 200)
+        self.assertEqual(desktop.clicks, [(560, 775)])
+        self.assertEqual(watcher.stats.chat_clicks, 1)
+
+    def test_the_toggle_is_not_clicked_twice(self) -> None:
+        desktop = FakeDesktop([self.CLOSED])  # the panel never appears
+        watcher = self._watcher(desktop, max_opens=1)
+        watcher.poll_once()
+        watcher.poll_once()
+        self.assertEqual(len(desktop.clicks), 1, "a second click on the toggle would close an open panel")
+        self.assertTrue(watcher._chat_closed_warned, "the failure is logged, not silent")
+
+    def test_an_open_panel_is_transcribed_and_not_clicked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = chat.ChatLog(Path(tmp) / "chat.txt")
+            desktop = FakeDesktop([self.OPEN])
+            watcher = self._watcher(desktop, log=log)
+            watcher.poll_once()
+            self.assertEqual(desktop.clicks, [])
+            self.assertEqual(watcher.stats.chat_lines, 1)
+            text = log.path.read_text(encoding="utf-8")
+            self.assertIn("Alice 10:41", text)
+            self.assertNotIn("Type a message", text)
+
+    def test_dialogs_are_not_treated_as_a_meeting(self) -> None:
+        # The same words in a dialog window must not turn into chat work: scope gates it.
+        desktop = FakeDesktop([self.OPEN])
+        desktop.windows = [window(cls="zRichMsgBoxClass", title="Zoom")]
+        watcher = make_watcher(desktop, chat_config=chat.ChatConfig(), chat_log=None)
+        watcher.poll_once()
+        self.assertEqual(desktop.clicks, [])
+        self.assertEqual(watcher.stats.chat_lines, 0)
+
+    def test_a_denylisted_label_is_never_clicked(self) -> None:
+        desktop = FakeDesktop([self.CLOSED])
+        rules = dialogs.Rules(rules=(), deny=("Chat",))
+        watcher = make_watcher(desktop, rules=rules, chat_config=chat.ChatConfig(), chat_log=None)
+        watcher.poll_once()
+        self.assertEqual(desktop.clicks, [], "the denylist outranks a chat label as it does an allowlist")
+
+    def test_a_verified_open_is_not_toggled_shut_when_the_composer_goes_unreadable(self) -> None:
+        # Poll 1 opens the panel (verified), poll 2 sees the toolbar again but no composer: clicking now would close
+        # the very panel the recording needs.
+        desktop = FakeDesktop([self.CLOSED, self.OPEN, self.CLOSED])
+        watcher = self._watcher(desktop)
+        watcher.poll_once()
+        watcher.poll_once()
+        self.assertEqual(len(desktop.clicks), 1)
+        self.assertTrue(watcher._chat_closed_warned, "the unreadable composer is logged, not clicked")
+
 
 if __name__ == "__main__":
     unittest.main()

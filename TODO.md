@@ -2,8 +2,8 @@
 
 Remaining work. Everything else — scheduling, joining, dialog handling, recording, crash resume, notifications,
 recurrence/tz, calendar sync, run history, HTML reports, disk/lock/black guards — is implemented and covered by
-`python -m unittest discover -s tests -t .` (341 tests). These items are open because they need something this
-machine cannot provide: a live meeting, your unlocked session, or Task Scheduler rights.
+`python -m unittest discover -s tests -t .` The items under "Blocked" are open because they need something a test
+machine cannot provide: a live meeting or your unlocked desktop. The optional items are behaviour not yet built.
 
 ## Blocked on a live session
 
@@ -27,11 +27,17 @@ machine cannot provide: a live meeting, your unlocked session, or Task Scheduler
 - [ ] **P6: locked session** — lock Windows before a scheduled start; expect exit 9, a clear log line, and no
       file. (The check and the display-awake call are unit-tested; the locked state itself is not reproducible
       in CI.)
+- [ ] **Chat panel + transcript** — join a meeting and confirm `clicking 'Chat' … to open the chat panel` followed
+      by `chat click verified`, a message in `<output-dir>/<stamp>_chat.txt`, no second toggle click, and (second
+      meeting) an already-open panel produces no open click. The labels/bands in `rules.json` → `"chat"` are
+      unmeasured until this runs; synthetic geometry is tested in `tests/test_chat.py`.
 
 ## Optional
 
 - [ ] **Zoom-native recorder mode** — `"recorder": "obs"|"zoom"`; drives the Zoom client's own recorder
       (`Alt+R`, host/co-host only), best fidelity, no OBS scene.
+- [ ] **Auto-leave after a run** — close the meeting or waiting-room window when a session ends. `probe --leave`
+      can close it; a recording cannot, so a waiting-room window is left for the next run to dismiss.
 - [x] **Teach mode in the UI** — a card lists one screenshot per unrecognised window class; naming the button
       appends a validated rule to `rules.json` (denylist wins, no duplicates, nothing clicked without a rule).
 - [ ] **Consent notice** — post "this meeting is being recorded" in the Zoom chat when recording starts.

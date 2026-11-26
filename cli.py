@@ -24,6 +24,7 @@ from rich.console import Console
 from rich.logging import RichHandler
 from rich.table import Table
 
+import chat
 import invite
 import notify
 import zoom_account
@@ -479,6 +480,7 @@ class SessionResult:
     path: str | None = None
     interrupted: bool = False
     shots_dir: Path | None = None
+    chat_log: Path | None = None
 
 
 def _sweep_empty_recordings(directory: Path, since: datetime) -> int:
@@ -630,6 +632,8 @@ def _record_session(
         return SessionResult(1)
 
     shots_dir = output_path / "_shots" / session_started.strftime("%Y%m%d-%H%M%S")
+    chat_log = chat.ChatLog(output_path / f"{session_started:%Y%m%d-%H%M%S}_chat.txt")
+
     def on_alert(alert) -> None:
         log.error(
             "needs_attention: unhandled Zoom dialog %s %r (shot: %s)",
@@ -657,6 +661,8 @@ def _record_session(
         shots_dir=shots_dir,
         email=email or zoom_account.discover(),
         on_alert=on_alert,
+        chat_config=chat.load_config(),
+        chat_log=chat_log,
     )
     watcher.start()
 
@@ -1002,7 +1008,13 @@ def _record_session(
             _sweep_empty_recordings(output_path, session_started)
         controller.close()
 
-    return SessionResult(exit_code, saved_path, interrupted, shots_dir)
+    return SessionResult(
+        exit_code,
+        saved_path,
+        interrupted,
+        shots_dir,
+        chat_log.path if chat_log.written else None,
+    )
 
 
 def _record_session_awake(**kwargs) -> SessionResult:
@@ -1059,6 +1071,8 @@ def _log_session(
         "path": str(result.path) if result.path else "",
         "detail": "interrupted" if result.interrupted else "",
     }
+    if result.chat_log is not None:
+        record["chat"] = str(result.chat_log)
     written = _write_report(schedule_path, record, result.shots_dir)
     if written is not None:
         record["report"] = str(written)
@@ -2381,6 +2395,8 @@ def runs(schedule_path: str, limit: int, as_json: bool) -> None:
             console.print(f"    -> {record['path']}")
         if record.get("report"):
             console.print(f"    report: {record['report']}")
+        if record.get("chat"):
+            console.print(f"    chat: {record['chat']}")
 
 
 @cli.command("install")
