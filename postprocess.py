@@ -222,10 +222,13 @@ def sample_luma(path: Path, at: float | None = None) -> int | None:
         return None
     path = Path(path)
     duration = inspect(path)[0]
-    moment = sample_at(duration if at is None else at)
+    # `at` is a timestamp, not a duration: running it through sample_at() turned 5400 s into 30 s and every
+    # tail check read the opening frame (measured 2026-11-28: an 80 s black tail reported as luma 255).
+    moment = sample_at(duration) if at is None else float(at)
     if duration > 0:
-        # Seeking to (or past) the end yields no frame: a 1-second test clip sampled at 1.0 s came back empty.
-        moment = min(moment, duration / 2)
+        # Seeking to (or past) the last frame yields nothing (a 1 s clip sampled at 1.0 s came back empty), so
+        # keep half a second of headroom.
+        moment = min(moment, max(duration - 0.5, 0.0))
     args = [binary, "-v", "error", "-ss", f"{moment:.1f}", "-i", str(path),
             "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
     try:

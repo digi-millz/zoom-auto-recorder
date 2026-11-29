@@ -91,6 +91,11 @@ machine cannot provide: a live meeting or your unlocked desktop. The optional it
       recording alive — 80 minutes / 4.16 GB of black. Home titles are now skipped when hidden, and three
       consecutive black checks stop the recording and keep the file (`BLACK_STOP_STREAK`).
 
+- [x] The finished file is checked at its **tail** as well as the middle (2026-11-28): `sample_luma(at=…)`
+      silently clamped to `duration/2`, so an 80 s black tail after 89 bright minutes read 255 at every
+      timestamp. Timestamps are now honoured (one second of headroom), `cli` samples the middle and the last 2 s
+      and raises `needs_attention` if either is black, and `launch_obs` defaults to *not* recording.
+
 ## Verification notes
 
 - Full suite: `.venv\Scripts\python.exe -m unittest discover -s tests -t .`

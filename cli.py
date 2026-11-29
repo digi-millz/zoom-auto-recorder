@@ -978,8 +978,11 @@ def _record_session(
                 )
                 saved_path = str(recording.path)
                 picture = postprocess.sample_luma(recording.path)
+                tail = postprocess.sample_luma(
+                    recording.path, at=max(recording.duration_sec - 2.0, 0.0)
+                )
                 log.info(
-                    "recording ready: %s (%.0fs, %.1f MB, video=%s audio=%s, picture=%s%s)",
+                    "recording ready: %s (%.0fs, %.1f MB, video=%s audio=%s, picture=%s%s, tail=%s)",
                     recording.path,
                     recording.duration_sec,
                     recording.size_bytes / 1_000_000,
@@ -987,15 +990,21 @@ def _record_session(
                     recording.has_audio,
                     "unknown" if picture is None else picture,
                     ", remuxed" if recording.remuxed else "",
+                    "unknown" if tail is None else tail,
+                )
+                worst = min(
+                    (value for value in (picture, tail) if value is not None), default=None
                 )
                 if not recording.ok:
                     exit_code = exit_code or EXIT_NO_FILE
-                elif picture is not None and picture <= postprocess.BLACK_FRAME_LUMA:
+                elif worst is not None and worst <= postprocess.BLACK_FRAME_LUMA:
                     # Valid streams, valid duration, black picture: exactly the file that slipped through on
-                    # 2026-11-15 because nothing looked at the frames after the session.
+                    # 2026-11-15 because nothing looked at the frames after the session. The tail is checked
+                    # because a meeting that ends leaves OBS pointed at a dead window (measured 2026-11-28).
                     log.error(
-                        "needs_attention: the finished file is black (max luma %s): %s",
+                        "needs_attention: the finished file is black (max luma %s, tail %s): %s",
                         picture,
+                        tail,
                         recording.path,
                     )
                     notify.send(
@@ -1004,7 +1013,7 @@ def _record_session(
                             notify.NEEDS_ATTENTION,
                             meeting=_recording_title(window.title, url, watcher.prejoin_title),
                             path=str(recording.path),
-                            detail=f"recording is black (max luma {picture})",
+                            detail=f"recording is black (max luma {worst})",
                         ),
                     )
             else:

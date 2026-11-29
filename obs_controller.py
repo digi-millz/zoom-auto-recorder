@@ -557,13 +557,15 @@ def obs_launch_args(
 def launch_obs(
     exe: str | Path,
     *,
-    start_recording: bool = True,
+    start_recording: bool = False,
     extra_args: Sequence[str] = (),
 ) -> subprocess.Popen:
-    """Launch OBS standalone, recording immediately.
+    """Launch OBS standalone, *not* recording.
 
-    OBS must be started with its own directory as the working directory, or it
-    fails to find its data files.
+    ``--startrecording`` is deliberately off by default: an output started that way records whatever scene OBS
+    had last, ignores the configured record directory and cannot be re-pointed — it is always better to prepare
+    the scene and send ``StartRecord`` over the socket (measured 2026-11-28: a black file plus exit 5). OBS must
+    be started with its own directory as the working directory, or it fails to find its data files.
     """
     exe = Path(exe)
     args = obs_launch_args(exe, start_recording=start_recording, extra_args=extra_args)
