@@ -7,6 +7,11 @@ machine cannot provide: a live meeting or your unlocked desktop. The optional it
 
 ## Blocked on a live session
 
+Phase C = the seven items below, run from `docs/live-acceptance.md`. As of 2026-11-28 both tasks are registered
+and the runner (pid 11156) is live, so items 3–4 need only scheduled events, not setup; 1–2 and 6 need a real
+link, and 5 needs the desktop locked by hand. `docs/spikes.md` closes the one code question (re-pointing mid
+recording cannot stop the output), so nothing below is waiting on a code change.
+
 - [ ] **P4: 5-minute recording acceptance** — record a real meeting, then `python main.py verify "<file>"
       --expected-minutes 5`: it checks one video stream (Zoom window only), audio present, and duration. The
       *picture* half still needs eyes: no desktop, no notifications; audio must be Zoom only (no system sounds,
@@ -50,6 +55,9 @@ machine cannot provide: a live meeting or your unlocked desktop. The optional it
       `RestartOnFailure` 3 × `PT1M`, `LogonType=InteractiveToken`, and `ZoomRecorder-watch` = every `PT5M`,
       `ExecutionTimeLimit=PT1H`. The resident runner holds `schedule.json.lock`; the watchdog's 5-minute
       "another runner holds …" lines are the expected loss, not a second recorder.
+- [x] `setup.bat` re-run 2026-11-28 on this checkout: `ZoomRecorder` + `ZoomRecorder-watch` re-registered
+      (`InteractiveToken`, `PT0S`, `IgnoreNew`, restart 3 × `PT1M`), Desktop/Start-menu shortcuts written, runner
+      live, `doctor.bat` green (OBS 33.0.1, OCR `True`); the failed `d0945b20` entry was removed.
 - [x] `tzdata` pinned — a fresh `.venv` (2026-11-20) had no tz database, so `ZoneInfo("UTC")` in
       `recurrence.normalize_spec` raised `ZoneInfoNotFoundError` and a repeating entry could never re-arm.
 
