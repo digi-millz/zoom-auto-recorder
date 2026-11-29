@@ -68,6 +68,26 @@ class SelectMeetingWindowTests(unittest.TestCase):
         untitled = WindowInfo(6, 10, "   ", "ZPContentViewWndClass", True, 1600, 900)
         self.assertIsNone(select_meeting_window([invisible, untitled]))
 
+    def test_hidden_meeting_window_is_used_only_when_allowed(self):
+        hidden = WindowInfo(7, 10, "Weekly sync", "ConfMultiTabContentWndClass", False, 1550, 830)
+        self.assertIsNone(select_meeting_window([hidden]))
+        match = select_meeting_window([hidden], allow_hidden=True)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.hwnd, hidden.hwnd)
+
+    def test_visible_window_beats_a_larger_hidden_one(self):
+        hidden = WindowInfo(7, 10, "Weekly sync", "ConfMultiTabContentWndClass", False, 1920, 1080)
+        visible = WindowInfo(8, 10, "Weekly sync", "ConfMultiTabContentWndClass", True, 1280, 720)
+        match = select_meeting_window([hidden, visible], allow_hidden=True)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.hwnd, visible.hwnd)
+
+    def test_a_hidden_home_frame_is_never_the_meeting(self):
+        stale = WindowInfo(11, 10, "Zoom Workplace", "ConfMultiTabContentWndClass", False, 1280, 720)
+        self.assertIsNone(select_meeting_window([stale], allow_hidden=True))
+
     def test_home_window_only_never_matches(self):
         self.assertIsNone(select_meeting_window([HOME]))
 

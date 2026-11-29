@@ -81,6 +81,16 @@ machine cannot provide: a live meeting or your unlocked desktop. The optional it
 - [x] The "This meeting is being recorded → OK" notice is clicked (`0K` accepted, which is how OCR reads it) and the
       note-taking / stage / ATL windows are never scanned, clicked or screenshotted (2026-11-16)
 
+- [x] OBS is launched **without** `--startrecording`, the scene is prepared, then `StartRecord` is sent
+      (2026-11-28): the adopted auto-recording captured OBS's own (black) scene, preparing the scene stopped it,
+      and the resume's `StartRecord` was rejected with `{}` — exit 5, a black 5 s file. `ObsController.start_record`
+      retries a rejected request for 8 s, and a hidden meeting window is now selected (`allow_hidden`, visible
+      windows win) and revealed with `show_window` before the capture is re-pointed.
+- [x] A hidden frame titled `Zoom Workplace` is no longer treated as the meeting (2026-11-28): after the call
+      ended, Zoom left two hidden `ConfMultiTabContentWndClass` frames behind and `allow_hidden` kept the
+      recording alive — 80 minutes / 4.16 GB of black. Home titles are now skipped when hidden, and three
+      consecutive black checks stop the recording and keep the file (`BLACK_STOP_STREAK`).
+
 ## Verification notes
 
 - Full suite: `.venv\Scripts\python.exe -m unittest discover -s tests -t .`

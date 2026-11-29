@@ -73,7 +73,14 @@ the road.
   rather than producing an unusable file.
 - `Zoom.exe` outlives the meeting — stop on the meeting **HWND**, never on process exit.
 - OBS: `StartRecord`/`StopRecord` must be confirmed by polling state; `StopRecord`'s `outputPath` can arrive via
-  the `RecordStateChanged` event, not the response.
+  the `RecordStateChanged` event, not the response. A **rejected** `StartRecord` (`{}`) means the previous output
+  is still stopping, not that recording is impossible — retry it; never launch OBS with `--startrecording`, because
+  that output records OBS's own scene and cannot be re-pointed (2026-11-28, black file + exit 5).
+- A Zoom meeting window can be **hidden** (`IsWindowVisible` false, not minimised) and then captures black and is
+  missed by the visible-only selector: select with `allow_hidden=True` for liveness and call `show_window` before
+  re-pointing (2026-11-28). A *hidden* frame titled `Zoom Workplace` is the window Zoom leaves behind after the
+  call, never a meeting — treating it as one recorded 4.16 GB of black. Three black checks in a row stop the
+  recording (`BLACK_STOP_STREAK`) instead of writing more.
 - Zoom's toolbar **Chat button is a toggle**, and the word can also occur in a chat message. Open it only from
   the OCR word inside the toolbar band, never twice, and never again after a verified open whose composer OCR
   later loses (`watcher._chat_opened`) — a second click closes the panel the recording needs.

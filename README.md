@@ -348,9 +348,10 @@ fails — and Google refreshes the feed with some delay.
    tool never assumes the recording started.
 6. The **scene is configured** for the meeting window and Zoom's audio (globals muted), and once per second the
    meeting **window handle**, the Zoom process, the OBS record state, free disk space and the capture itself are
-   checked. Ten seconds in, and then every minute, a frame is read back from OBS: if it is black (minimised window,
-   locked session) the capture is re-pointed once and `needs_attention` is raised — instead of silently recording
-   black for an hour.
+   checked. Ten seconds in, and then every minute, a frame is read back from OBS: if it is black (hidden or
+   minimised window, locked session) the window is revealed and the capture re-pointed once, and `needs_attention`
+   is raised. Three black checks in a row — a window that went away rather than one that was recreated — stop the
+   recording and keep the file, instead of recording black for an hour (measured 2026-11-28: 4.16 GB of black).
 7. On exit, `StopRecord` is sent and confirmed, the original OBS recording
    directory is restored, the socket is closed, and the file path reported by
    OBS (`RecordStateChanged`) is logged.
@@ -382,17 +383,22 @@ default**: a meeting that runs over keeps recording until the host closes it (or
 ## OBS fallback when OBS is not running
 
 If the WebSocket is unreachable **and** no `obs*.exe` process exists, the tool
-launches `obs64.exe --startrecording --minimize-to-tray` with the executable's
-own directory as the working directory (OBS requires it), then waits up to 45 s
-for the WebSocket to come up so it can still stop the recording.
+launches `obs64.exe --minimize-to-tray` with the executable's own directory as
+the working directory (OBS requires it) and waits up to 45 s for the WebSocket.
+
+It deliberately does **not** pass `--startrecording`: an output started by OBS's
+own launch parameters records whatever scene OBS had last (measured 2026-11-28:
+a black file from the user's own scene), cannot be given `--output-dir`, and is
+what made the resume after that output stopped fail (`OBS rejected StartRecord`).
+Once the socket is up the recorder points OBS at this meeting's window and
+starts the output itself, so every file honours `--output-dir` and can be stopped.
 
 Consequences to know about:
 
-- The first file is opened by OBS's *configured* recording folder, so
-  `--output-dir` cannot be applied to that recording. The tool warns about this.
-- `obs --stoprecording` **does not exist**; without a reachable WebSocket there
-  is no way to stop the recording from this tool. You are told to stop it
-  manually.
+- If the WebSocket never comes up, nothing is recorded: the log says
+  `OBS was launched but is not recording` and the run exits with code 3. There
+  is no `obs --stoprecording` equivalent, so an auto-started recording could
+  never have been stopped from this tool anyway.
 - If OBS is already running but its WebSocket server is disabled, the tool does
   not launch a second instance (OBS does not support that usefully). It exits
   with code 3 and the exact setting to enable.
