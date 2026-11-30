@@ -9,8 +9,9 @@ Base: `digi-millz/zoom-auto-recorder` @ `59ed3f1` (cloned here). Python 3.13, Cl
 
 > **Status: delivered (2026-11-14).** P1–P5 are implemented and verified against live meetings; the measured
 > evidence (dialog inventory, capture matrix, audio) is in `docs/spikes.md`, the working rules are in `AGENTS.md`.
-> Read the plan for the reasoning; read `docs/spikes.md` for what the machine actually does. Open items: per-event
-> mic, auto-leave, and `.ics` RRULE fidelity — see the Limitations in `README.md`.
+> Read the plan for the reasoning; read `docs/spikes.md` for what the machine actually does. P6 operations are
+> implemented too (run history, HTML reports, restart-on-failure, watchdog); what is left needs a live session or
+> is optional — see `TODO.md`.
 
 ---
 
@@ -25,7 +26,7 @@ in `MACHINE.md`, which is gitignored and replaced per machine. What is tracked i
 | Repo upstream: `digi-millz/zoom-auto-recorder` @ `59ed3f1`, single commit, **no LICENSE** → private use only | `git log`; no `LICENSE*` |
 | Python **3.13**, wherever it is installed — no interpreter path is recorded | `py -3.13 -m venv .venv`; bare `python` is the Microsoft Store stub |
 | `requirements.txt` installs everything the app imports, OCR ladder included | `pip install -r requirements.txt`; `python -c "import ocr; print(ocr.available())"` → `True` |
-| Suite is green on a clean venv (**307 tests** at this writing) | `.venv\Scripts\python -m unittest discover -s tests -t .` |
+| Suite is green on a clean venv (**342 tests** on 2026-11-30) | `.venv\Scripts\python -m unittest discover -s tests -t .` |
 | OBS Studio 28+ with the WebSocket server on 4455, Zoom desktop signed in, ffmpeg on `PATH` | `main.py status`; `main.py record --url … --dry-run` → `preflight OK` |
 | Nothing assumes a DPI, a GPU, a monitor count or a drive letter | coordinates come from capture origins; paths are relative (`AGENTS.md`) |
 

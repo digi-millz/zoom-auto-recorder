@@ -9,23 +9,40 @@ Windows only — it drives the Win32 window APIs and the Zoom desktop app.
 ```
 zoom-auto-recorder/
 ├── main.py              # Entry point (python main.py record ...)
-├── cli.py               # Click command, orchestration, exit codes, cleanup
-├── scheduler.py         # datetime maths + live countdown
-├── window_manager.py    # Win32 window discovery / maximise, zoommtg:// launch
-├── obs_controller.py    # OBS WebSocket v5 control + standalone launch fallback
-├── store.py             # JSON schedule, recurrence roll-forward, lock, stop marker
-├── webui.py             # localhost JSON API + runner control (token-guarded)
-├── ui.html              # calendar page (no external assets)
-├── ics.py               # minimal .ics -> schedule importer
-├── report.py            # per-run HTML report (record + screenshots, self-contained)
-├── requirements.txt
+├── cli.py               # Click commands, runner, session flow, exit codes
+├── store.py             # schedule.json (entries + settings), recurrence roll-forward, lock, stop marker
+├── scheduler.py         # date parsing, countdown, runner-needed predicate
+├── recurrence.py        # RRULE + timezone maths (the only place occurrences are computed)
+├── window_manager.py    # zoommtg launch, window discovery/selection, maximise, click/type
+├── obs_controller.py    # obs-websocket v5 client, record control, directory override, crash guard
+├── watcher.py           # session loop: capture → read → decide → click → verify → alert
+├── dialogs.py           # pure rule matching: OCR words → the click to make (no Win32)
+├── ocr.py               # Windows.Media.Ocr words with pixel boxes
+├── win_capture.py       # window frames (PrintWindow), screen origin, black-frame check
+├── scene.py             # OBS scene bootstrap: window capture, app audio, mute globals, per-entry mic
+├── postprocess.py       # remux, rename, ffprobe verification
+├── report.py            # per-run HTML report (record + screenshots, one self-contained file)
+├── teach.py             # teach mode: unmatched-dialog screenshots → validated rules.json rule
+├── notify.py            # opt-in webhook (done/failed/needs_attention/missed)
+├── invite.py            # parse a pasted invitation, compare meeting identity
+├── zoom_account.py      # read the Zoom email from the client's own config
+├── ics.py               # .ics file or feed → schedule importer
+├── webui.py, ui.html    # localhost calendar/control panel (token-guarded)
+├── defaults.py          # values shared by CLI, UI and runner
+├── rules.json           # dialog labels and limits (data, not code)
+├── setup.bat            # per-machine venv + requirements + logon task + watchdog
+├── doctor.bat           # read-only health screen
+├── assets/              # zoom-recorder.ico (+ .png preview)
+├── tools/make_icon.py   # regenerates the icon per size
+├── docs/                # spikes.md (live evidence), live-acceptance.md
 ├── tests/               # unittest suite (no Zoom/OBS required)
+├── requirements.txt, pyproject.toml
 └── README.md
 ```
 
 ## Requirements
 
-- Windows 10/11, Python 3.10+
+- Windows 10/11, Python 3.13 (`requires-python` enforces it).
 - Zoom desktop client, installed and **signed in**
 - OBS Studio 28+ (ships obs-websocket 5.x). No scene to build: the recorder creates the Zoom-window capture and
   the per-process audio source itself and makes that scene live before every recording.
@@ -470,7 +487,8 @@ Run these once on the target machine; they cannot be automated here.
 - If OBS dies (or its socket drops) mid-meeting, the recorder relaunches OBS, keeps the finished part and resumes
   into a `…-part-2` file — up to two resumes per meeting. A part shorter than OBS's first flushed frame is
   discarded rather than left as a 0-byte file.
-- `.ics` import still flattens complex RRULEs (`BYDAY=MO,WE`, `COUNT`, `UNTIL`) to `weekly`; edit the entry
-  afterwards, or add it with `--rrule`.
+- `.ics` import keeps `FREQ`/`INTERVAL`/`BYDAY`/`COUNT`/`UNTIL` as written; only a rule it cannot express
+  (`BYMONTHDAY`, `WKST`, …) is dropped to a single occurrence, with a log line. Edit the entry afterwards, or add
+  it with `--rrule`.
 - The GUI is a localhost control panel with a per-launch token, not a multi-user service; do not bind it to a
   public interface.
