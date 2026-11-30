@@ -226,3 +226,16 @@ The 18:00 run itself was healthy up to the first six minutes (`recordings/runner
 verified at 18:00:03, meeting window `ConfMultiTabContentWndClass` maximised 18:00:05, `OBS confirmed the recording
 is active` 18:00:06 with scene `Zoom auto-recorder`, and `2026-11-20 18-00-05.mkv` at **32.7 MB by 18:06:51**
 (≈0.6 Mbit/s, in line with the CQP 30 numbers above). No black-frame warning, so the 10 s luma check passed.
+
+## 2026-11-30 — launching a stopped OBS auto-updates and restarts it
+
+At 17:24 OBS was not running (socket refused at 127.0.0.1:4455) six minutes before a scheduled entry. Launched by hand
+with `--minimize-to-tray`: the first process (pid 37500, 33.0.1) exited within 30 s and a second one (pid 40060)
+listened on 4455 with **33.0.3** — the updater had run and restarted it. During that window a probe got
+`actively refused`, then `Empty response to Identify, password may be incorrect` while the socket was up but the
+handshake not settled; a retry authenticated.
+
+Also re-confirmed the `OBS_PASSWORD` trap: the User environment value ended in **three** `\r` characters
+(`len=19`, `suffix='\r\r\r'`); passing the raw value fails the handshake, `rstrip("\r\n")` (`cli._obs_password`)
+authenticates. Practical consequence: never launch OBS for a timed meeting at the last minute — start it early
+enough to absorb an update restart.
