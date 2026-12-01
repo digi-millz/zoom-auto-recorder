@@ -122,6 +122,34 @@ class PictureCheckTests(unittest.TestCase):
         self.assertLessEqual(black, postprocess.BLACK_FRAME_LUMA)
         self.assertGreater(white, postprocess.BLACK_FRAME_LUMA)
 
+    def test_a_timestamp_past_the_middle_is_honoured(self) -> None:
+        # 2026-11-28: an 80 s black tail sat after 89 bright minutes, and `at=5400` was silently rewritten to
+        # duration/2, so every sample read 255. White for 3 s, black for the last second, sampled near the end.
+        if postprocess.shutil.which("ffmpeg") is None:
+            self.skipTest("ffmpeg not on PATH")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "white-then-black.mp4"
+            subprocess.run(
+                [
+                    postprocess.shutil.which("ffmpeg"), "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=white:s=160x90:d=3",
+                    "-f", "lavfi", "-i", "color=c=black:s=160x90:d=1",
+                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+            head = postprocess.sample_luma(path, at=1.0)
+            tail = postprocess.sample_luma(path, at=3.9)
+        self.assertIsNotNone(head)
+        self.assertIsNotNone(tail)
+        assert head is not None and tail is not None
+        self.assertGreater(head, postprocess.BLACK_FRAME_LUMA)
+        self.assertLessEqual(tail, postprocess.BLACK_FRAME_LUMA)
+
+
 class ProbeParsingTests(unittest.TestCase):
     def test_reads_duration_and_stream_kinds(self) -> None:
         payload = (

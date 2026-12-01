@@ -55,5 +55,18 @@
       "action": { "kind": "clickText" },
       "max_fires": 1
     }
-  ]
+  ],
+  "chat": {
+    "enabled": true,
+    "open_labels": ["Chat"],
+    "header_labels": ["Chat"],
+    "composer_labels": ["Type a message here", "Type a message", "Send to", "Everyone"],
+    "new_message_labels": ["New messages", "New message", "1 new message", "Jump to latest"],
+    "chrome_labels": ["Chat", "Everyone", "Send", "Send to", "Type a message here", "Type a message"],
+    "header_bottom": 0.35,
+    "toolbar_top": 0.55,
+    "composer_top": 0.6,
+    "indent": 12,
+    "max_opens": 2
+  }
 }

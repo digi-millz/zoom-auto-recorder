@@ -1,5 +1,5 @@
 # Runtime dependencies for the Zoom meeting recorder.
-# Python 3.13 on Windows (the only supported runtime).
+# Python 3.13 (Windows; what `setup.bat` builds and the suite is verified against).
 
 click>=8.1,<9
 rich>=13,<15

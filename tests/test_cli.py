@@ -120,6 +120,24 @@ class MonitorLoopTests(unittest.TestCase):
         self.assertEqual(len(repoints), 1, "re-point exactly once, then alarm")
         self.assertGreaterEqual(len(alerts), 2)
 
+    def test_sustained_black_stops_instead_of_recording_it_forever(self):
+        alerts = []
+        controller = FakeController()
+        with patch.object(cli, "BLACK_FIRST_CHECK", 0.0), patch.object(
+            cli, "BLACK_RECHECK", 0.0
+        ):
+            code = self.monitor(
+                [MEETING] * 20,
+                controller=controller,
+                capture_luma=lambda: 0,
+                repoint_capture=lambda: None,
+                on_black=alerts.append,
+            )
+        self.assertEqual(code, cli.EXIT_OK)
+        # The iteration that stops the loop returns before polling OBS, so one fewer call than alerts.
+        self.assertEqual(controller.calls, cli.BLACK_STOP_STREAK - 1)
+        self.assertEqual(len(alerts), cli.BLACK_STOP_STREAK)
+
     def test_an_expired_waiting_room_stops_the_recording(self):
         with patch.object(cli, "waiting_room_expired", return_value=True):
             code = self.monitor(

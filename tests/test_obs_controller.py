@@ -61,6 +61,7 @@ class FakeClient:
         self.calls = []
         self.handlers = []
         self.recording = False
+        self.reject_start_times = 0
         self.set_directory_ok = set_directory_ok
         self.start_works = start_works
         self.reject_status = reject_status
@@ -96,6 +97,9 @@ class FakeClient:
                 return Response({}, status=False)
             return Response({"outputActive": self.recording})
         if name == "StartRecord":
+            if self.reject_start_times:
+                self.reject_start_times -= 1
+                return Response({}, status=False)
             if self.start_works:
                 self.recording = True
             return Response()
@@ -157,6 +161,19 @@ class ObsControllerTests(unittest.TestCase):
         self.connect()
         with self.assertRaises(ObsError):
             self.controller.is_recording()
+
+    def test_start_record_retries_a_rejected_request(self):
+        self.client.reject_start_times = 2
+        self.connect()
+        self.controller.start_record(timeout=1.0, retry_for=5.0)
+        self.assertTrue(self.controller.is_recording())
+        self.assertEqual(self.client.calls.count("StartRecord"), 3)
+
+    def test_start_record_gives_up_when_obs_keeps_rejecting(self):
+        self.client.reject_start_times = 999
+        self.connect()
+        with self.assertRaises(ObsError):
+            self.controller.start_record(timeout=0.2, retry_for=0.1)
 
     def test_ensure_record_dir_uses_request_when_supported(self):
         self.connect()

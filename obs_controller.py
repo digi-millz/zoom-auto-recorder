@@ -207,12 +207,26 @@ class ObsController:
                 raise ObsError(f"OBS never reported the recording as {state} within {timeout:.0f}s")
             time.sleep(0.25)
 
-    def start_record(self, timeout: float = 15.0) -> None:
-        log.info("requesting OBS StartRecord")
-        try:
-            self._call(self._requests().StartRecord())
-        except ObsError as exc:
-            raise ObsError(f"StartRecord failed: {exc}") from exc
+    def start_record(self, timeout: float = 15.0, retry_for: float = 8.0) -> None:
+        """Ask OBS to record, retrying a *rejected* request for a few seconds.
+
+        OBS refuses ``StartRecord`` with an empty status while the previous output is still stopping — the
+        state right after a crash resume relaunched OBS, and after an adopted ``--startrecording`` output was
+        stopped (measured 2026-11-28: ``StartRecord failed: OBS rejected StartRecord: {}`` two milliseconds
+        after the request, the same instance still tearing down). A rejection is retried; a request that OBS
+        accepts but never confirms still raises after *timeout*.
+        """
+        deadline = time.monotonic() + retry_for
+        while True:
+            log.info("requesting OBS StartRecord")
+            try:
+                self._call(self._requests().StartRecord())
+                break
+            except ObsError as exc:
+                if time.monotonic() >= deadline:
+                    raise ObsError(f"StartRecord failed: {exc}") from exc
+                log.warning("OBS rejected StartRecord (%s); retrying", exc)
+                time.sleep(0.5)
         self._wait_active(True, timeout)
         log.info("OBS confirmed the recording is active")
 
@@ -543,13 +557,15 @@ def obs_launch_args(
 def launch_obs(
     exe: str | Path,
     *,
-    start_recording: bool = True,
+    start_recording: bool = False,
     extra_args: Sequence[str] = (),
 ) -> subprocess.Popen:
-    """Launch OBS standalone, recording immediately.
+    """Launch OBS standalone, *not* recording.
 
-    OBS must be started with its own directory as the working directory, or it
-    fails to find its data files.
+    ``--startrecording`` is deliberately off by default: an output started that way records whatever scene OBS
+    had last, ignores the configured record directory and cannot be re-pointed — it is always better to prepare
+    the scene and send ``StartRecord`` over the socket (measured 2026-11-28: a black file plus exit 5). OBS must
+    be started with its own directory as the working directory, or it fails to find its data files.
     """
     exe = Path(exe)
     args = obs_launch_args(exe, start_recording=start_recording, extra_args=extra_args)

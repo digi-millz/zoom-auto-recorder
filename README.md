@@ -8,41 +8,32 @@ Windows only — it drives the Win32 window APIs and the Zoom desktop app.
 
 ```
 zoom-auto-recorder/
-├── main.py              # Entry point (python main.py record ...)
-├── cli.py               # Click commands, runner, session flow, exit codes
-├── store.py             # schedule.json (entries + settings), recurrence roll-forward, lock, stop marker
-├── scheduler.py         # date parsing, countdown, runner-needed predicate
-├── recurrence.py        # RRULE + timezone maths (the only place occurrences are computed)
-├── window_manager.py    # zoommtg launch, window discovery/selection, maximise, click/type
-├── obs_controller.py    # obs-websocket v5 client, record control, directory override, crash guard
-├── watcher.py           # session loop: capture → read → decide → click → verify → alert
-├── dialogs.py           # pure rule matching: OCR words → the click to make (no Win32)
-├── ocr.py               # Windows.Media.Ocr words with pixel boxes
-├── win_capture.py       # window frames (PrintWindow), screen origin, black-frame check
-├── scene.py             # OBS scene bootstrap: window capture, app audio, mute globals, per-entry mic
-├── postprocess.py       # remux, rename, ffprobe verification
-├── report.py            # per-run HTML report (record + screenshots, one self-contained file)
-├── teach.py             # teach mode: unmatched-dialog screenshots → validated rules.json rule
-├── notify.py            # opt-in webhook (done/failed/needs_attention/missed)
-├── invite.py            # parse a pasted invitation, compare meeting identity
-├── zoom_account.py      # read the Zoom email from the client's own config
-├── ics.py               # .ics file or feed → schedule importer
-├── webui.py, ui.html    # localhost calendar/control panel (token-guarded)
-├── defaults.py          # values shared by CLI, UI and runner
-├── rules.json           # dialog labels and limits (data, not code)
-├── setup.bat            # per-machine venv + requirements + logon task + watchdog
-├── doctor.bat           # read-only health screen
-├── assets/              # zoom-recorder.ico (+ .png preview)
-├── tools/make_icon.py   # regenerates the icon per size
-├── docs/                # spikes.md (live evidence), live-acceptance.md
-├── tests/               # unittest suite (no Zoom/OBS required)
+├── main.py, cli.py        # entry point; commands, runner, session flow, exit codes
+├── store.py               # schedule.json (entries + settings), roll-forward, lock, stop marker
+├── scheduler.py           # date parsing, countdown
+├── recurrence.py          # RRULE + timezone maths (the only place occurrences are computed)
+├── window_manager.py      # zoommtg launch, window discovery/selection, clicks, typing
+├── obs_controller.py      # obs-websocket v5 client, record control, crash-marker guard
+├── scene.py               # OBS scene: window capture, per-process audio, mic policy
+├── postprocess.py         # remux, rename, ffprobe verification
+├── watcher.py, dialogs.py, chat.py # dialog + chat loop; rule matching; panel state and transcript
+├── ocr.py, win_capture.py # Windows OCR words and boxes; window frames, black-frame check
+├── rules.json             # dialog labels and limits (data, not code)
+├── webui.py, ui.html      # localhost calendar/control panel (token-guarded, single instance)
+├── notify.py, invite.py   # webhook; pasted-invitation parsing and meeting identity
+├── ics.py, report.py      # .ics import; per-run HTML report
+├── teach.py, defaults.py  # teach mode; values shared by CLI, UI and runner
+├── zoom_account.py        # reads the Zoom email from the client's own config
+├── setup.bat, doctor.bat  # one-shot install; read-only health screen
+├── assets/, tools/        # shortcut icon; the script that draws it
 ├── requirements.txt, pyproject.toml
-└── README.md
+├── docs/, tests/
+└── MACHINE.md             # per-machine facts, gitignored (see AGENTS.md)
 ```
 
 ## Requirements
 
-- Windows 10/11, Python 3.13 (`requires-python` enforces it).
+- Windows 10/11, Python 3.13 (`setup.bat` builds the venv with `py -3.13`; `requires-python` enforces it).
 - Zoom desktop client, installed and **signed in**
 - OBS Studio 28+ (ships obs-websocket 5.x). No scene to build: the recorder creates the Zoom-window capture and
   the per-process audio source itself and makes that scene live before every recording.
@@ -130,11 +121,16 @@ re-arms the event after each recording (weekdays skips Saturday/Sunday).
   "entries": [
     {
       "id": "4bfaf89e",
-      "url": "https://us06web.zoom.us/j/85091120436",
+      "url": "https://us06web.zoom.us/j/85091120436?pwd=abc",
       "start": "2026-11-09 10:00",
+      "tz": "America/New_York",
+      "rrule": "FREQ=WEEKLY;BYDAY=MO",
+      "anchor": "2026-11-09 10:00",
+      "repeat": null,
       "output_dir": null,
       "note": "standup",
-      "repeat": "weekly",
+      "email": null,
+      "mic": false,
       "status": "pending",
       "created": "2026-11-09 09:00:00",
       "last_exit_code": null,
@@ -143,6 +139,10 @@ re-arms the event after each recording (weekdays skips Saturday/Sunday).
   ]
 }
 ```
+
+The `rrule`/`tz`/`anchor` fields carry the recurrence; `repeat` is the legacy alias older schedules use, and
+unknown keys are ignored on load. Global defaults live beside the entries as `settings.output_dir`,
+`settings.email`, `settings.notify_url` and `settings.calendar_url`.
 
 Runner semantics:
 
@@ -284,7 +284,7 @@ does it when nobody is looking.
 
 Every session — runner or single-shot `record` — appends one JSON line to
 `logs/runs.jsonl` next to `schedule.json` (`ts`, `entry`, `meeting`, `scheduled`,
-`status`, `exit_code`, `seconds`, `path`, `detail`, `report`). A failed append is a logged
+`status`, `exit_code`, `seconds`, `path`, `detail`, `report`, `chat`). A failed append is a logged
 warning, never a failed recording. A damaged line is skipped on read.
 
 When the session took screenshots (dialog handling), the same run also writes
@@ -348,12 +348,28 @@ fails — and Google refreshes the feed with some delay.
    tool never assumes the recording started.
 6. The **scene is configured** for the meeting window and Zoom's audio (globals muted), and once per second the
    meeting **window handle**, the Zoom process, the OBS record state, free disk space and the capture itself are
-   checked. Ten seconds in, and then every minute, a frame is read back from OBS: if it is black (minimised window,
-   locked session) the capture is re-pointed once and `needs_attention` is raised — instead of silently recording
-   black for an hour.
+   checked. Ten seconds in, and then every minute, a frame is read back from OBS: if it is black (hidden or
+   minimised window, locked session) the window is revealed and the capture re-pointed once, and `needs_attention`
+   is raised. Three black checks in a row — a window that went away rather than one that was recreated — stop the
+   recording and keep the file, instead of recording black for an hour (measured 2026-11-28: 4.16 GB of black).
 7. On exit, `StopRecord` is sent and confirmed, the original OBS recording
    directory is restored, the socket is closed, and the file path reported by
    OBS (`RecordStateChanged`) is logged.
+
+### Chat in the recording
+
+The in-meeting chat is opened once by clicking the **located** "Chat" label in the meeting toolbar (`chat.py`) —
+never a keyboard shortcut, never a window fraction. Zoom scrolls the panel by itself while it is pinned at the
+bottom; when it is not, Zoom's "new messages" indicator is clicked by label. That is the whole mechanism: Zoom
+has no chat API, so this is OCR plus a verified click. A click that was verified as opening the panel is never
+repeated, so an unreadable composer cannot toggle it shut; if the panel never appears within `max_opens`, one
+warning is logged and the recording continues without it.
+
+Every visible line inside the panel is also appended to `<output-dir>/<stamp>_chat.txt`, timestamped with when it
+first appeared; the run record carries the path as `chat` and `runs` prints it. It is best effort by nature: a
+message that scrolls off between two 700 ms polls is not transcribed, and OCR errors are copied verbatim. Labels
+and bands live under `"chat"` in `rules.json`; `"enabled": false` turns it off. A layout whose labels differ
+classifies as unknown → **no click**, one warning.
 
 ### Why the window handle and not the process
 
@@ -367,17 +383,22 @@ default**: a meeting that runs over keeps recording until the host closes it (or
 ## OBS fallback when OBS is not running
 
 If the WebSocket is unreachable **and** no `obs*.exe` process exists, the tool
-launches `obs64.exe --startrecording --minimize-to-tray` with the executable's
-own directory as the working directory (OBS requires it), then waits up to 45 s
-for the WebSocket to come up so it can still stop the recording.
+launches `obs64.exe --minimize-to-tray` with the executable's own directory as
+the working directory (OBS requires it) and waits up to 45 s for the WebSocket.
+
+It deliberately does **not** pass `--startrecording`: an output started by OBS's
+own launch parameters records whatever scene OBS had last (measured 2026-11-28:
+a black file from the user's own scene), cannot be given `--output-dir`, and is
+what made the resume after that output stopped fail (`OBS rejected StartRecord`).
+Once the socket is up the recorder points OBS at this meeting's window and
+starts the output itself, so every file honours `--output-dir` and can be stopped.
 
 Consequences to know about:
 
-- The first file is opened by OBS's *configured* recording folder, so
-  `--output-dir` cannot be applied to that recording. The tool warns about this.
-- `obs --stoprecording` **does not exist**; without a reachable WebSocket there
-  is no way to stop the recording from this tool. You are told to stop it
-  manually.
+- If the WebSocket never comes up, nothing is recorded: the log says
+  `OBS was launched but is not recording` and the run exits with code 3. There
+  is no `obs --stoprecording` equivalent, so an auto-started recording could
+  never have been stopped from this tool anyway.
 - If OBS is already running but its WebSocket server is disabled, the tool does
   not launch a second instance (OBS does not support that usefully). It exits
   with code 3 and the exact setting to enable.
@@ -396,7 +417,7 @@ and restores the previous value on exit.
 | 3 | OBS unreachable / authentication failed / OBS not found |
 | 4 | no Zoom meeting window within `--join-timeout` |
 | 5 | `StartRecord` was rejected or never confirmed |
-| 6 | WebSocket lost during recording (check OBS; the file may still exist) |
+| 6 | OBS's socket dropped during recording. A single-shot `record` exits; the runner relaunches OBS and resumes into a "part 2", and the mkv written so far is playable |
 | 7 | no recording file was found or it is empty (check OBS/log) |
 | 8 | not enough free disk space (`--min-free-gb`) |
 | 9 | the Windows session is locked — the capture would be black; the entry stays pending |
@@ -447,8 +468,8 @@ Run these once on the target machine; they cannot be automated here.
    file plays.
 7. Start a recording manually in OBS, run the tool → it exits 1 without
    touching the existing recording.
-8. Kill OBS mid-recording → the tool exits 6 and says the recording may still
-   exist.
+8. Kill OBS mid-recording → a single-shot `record` exits 6 and says the recording may still exist; the runner
+   relaunches OBS, resumes into `… (part 2)`, and both files play.
 9. Ctrl+C during recording stops it; with `--keep-recording-on-interrupt` it does
    not.
 
@@ -487,8 +508,11 @@ Run these once on the target machine; they cannot be automated here.
 - If OBS dies (or its socket drops) mid-meeting, the recorder relaunches OBS, keeps the finished part and resumes
   into a `…-part-2` file — up to two resumes per meeting. A part shorter than OBS's first flushed frame is
   discarded rather than left as a 0-byte file.
-- `.ics` import keeps `FREQ`/`INTERVAL`/`BYDAY`/`COUNT`/`UNTIL` as written; only a rule it cannot express
-  (`BYMONTHDAY`, `WKST`, …) is dropped to a single occurrence, with a log line. Edit the entry afterwards, or add
-  it with `--rrule`.
+- `.ics` import keeps `FREQ`, `INTERVAL`, `BYDAY`, `UNTIL`, `COUNT` and `TZID`. A rule it cannot express
+  (`BYMONTHDAY`, `WKST`, …) imports as a single occurrence and is logged; edit the entry afterwards, or add it with
+  `--rrule`.
+- Chat capture is OCR: the panel is opened, followed and transcribed from screen text. A message that leaves the
+  pane between two polls is missing from the sidecar, and an unrecognised layout is left alone (warning) rather
+  than clicked.
 - The GUI is a localhost control panel with a per-launch token, not a multi-user service; do not bind it to a
   public interface.

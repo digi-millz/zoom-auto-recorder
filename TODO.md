@@ -2,10 +2,15 @@
 
 Remaining work. Everything else — scheduling, joining, dialog handling, recording, crash resume, notifications,
 recurrence/tz, calendar sync, run history, HTML reports, disk/lock/black guards — is implemented and covered by
-`python -m unittest discover -s tests -t .` (342 tests). These items are open because they need something this
-machine cannot provide: a live meeting, your unlocked session, or Task Scheduler rights.
+`python -m unittest discover -s tests -t .` The items under "Blocked" are open because they need something a test
+machine cannot provide: a live meeting or your unlocked desktop. The optional items are behaviour not yet built.
 
 ## Blocked on a live session
+
+Phase C = the seven items below, run from `docs/live-acceptance.md`. As of 2026-11-28 both tasks are registered
+and the runner (pid 11156) is live, so items 3–4 need only scheduled events, not setup; 1–2 and 6 need a real
+link, and 5 needs the desktop locked by hand. `docs/spikes.md` closes the one code question (re-pointing mid
+recording cannot stop the output), so nothing below is waiting on a code change.
 
 - [ ] **P4: 5-minute recording acceptance** — record a real meeting, then `python main.py verify "<file>"
       --expected-minutes 5`: it checks one video stream (Zoom window only), audio present, and duration. The
@@ -27,11 +32,17 @@ machine cannot provide: a live meeting, your unlocked session, or Task Scheduler
 - [ ] **P6: locked session** — lock Windows before a scheduled start; expect exit 9, a clear log line, and no
       file. (The check and the display-awake call are unit-tested; the locked state itself is not reproducible
       in CI.)
+- [ ] **Chat panel + transcript** — join a meeting and confirm `clicking 'Chat' … to open the chat panel` followed
+      by `chat click verified`, a message in `<output-dir>/<stamp>_chat.txt`, no second toggle click, and (second
+      meeting) an already-open panel produces no open click. The labels/bands in `rules.json` → `"chat"` are
+      unmeasured until this runs; synthetic geometry is tested in `tests/test_chat.py`.
 
 ## Optional
 
 - [ ] **Zoom-native recorder mode** — `"recorder": "obs"|"zoom"`; drives the Zoom client's own recorder
       (`Alt+R`, host/co-host only), best fidelity, no OBS scene.
+- [ ] **Auto-leave after a run** — close the meeting or waiting-room window when a session ends. `probe --leave`
+      can close it; a recording cannot, so a waiting-room window is left for the next run to dismiss.
 - [x] **Teach mode in the UI** — a card lists one screenshot per unrecognised window class; naming the button
       appends a validated rule to `rules.json` (denylist wins, no duplicates, nothing clicked without a rule).
 - [ ] **Consent notice** — post "this meeting is being recorded" in the Zoom chat when recording starts.
@@ -44,6 +55,9 @@ machine cannot provide: a live meeting, your unlocked session, or Task Scheduler
       `RestartOnFailure` 3 × `PT1M`, `LogonType=InteractiveToken`, and `ZoomRecorder-watch` = every `PT5M`,
       `ExecutionTimeLimit=PT1H`. The resident runner holds `schedule.json.lock`; the watchdog's 5-minute
       "another runner holds …" lines are the expected loss, not a second recorder.
+- [x] `setup.bat` re-run 2026-11-28 on this checkout: `ZoomRecorder` + `ZoomRecorder-watch` re-registered
+      (`InteractiveToken`, `PT0S`, `IgnoreNew`, restart 3 × `PT1M`), Desktop/Start-menu shortcuts written, runner
+      live, `doctor.bat` green (OBS 33.0.1, OCR `True`); the failed `d0945b20` entry was removed.
 - [x] `tzdata` pinned — a fresh `.venv` (2026-11-20) had no tz database, so `ZoneInfo("UTC")` in
       `recurrence.normalize_spec` raised `ZoneInfoNotFoundError` and a repeating entry could never re-arm.
 
@@ -74,6 +88,21 @@ machine cannot provide: a live meeting, your unlocked session, or Task Scheduler
       came out as `zoom-89538600487` although Zoom had displayed "Day 1 of Wealth Workshop" (2026-11-16)
 - [x] The "This meeting is being recorded → OK" notice is clicked (`0K` accepted, which is how OCR reads it) and the
       note-taking / stage / ATL windows are never scanned, clicked or screenshotted (2026-11-16)
+
+- [x] OBS is launched **without** `--startrecording`, the scene is prepared, then `StartRecord` is sent
+      (2026-11-28): the adopted auto-recording captured OBS's own (black) scene, preparing the scene stopped it,
+      and the resume's `StartRecord` was rejected with `{}` — exit 5, a black 5 s file. `ObsController.start_record`
+      retries a rejected request for 8 s, and a hidden meeting window is now selected (`allow_hidden`, visible
+      windows win) and revealed with `show_window` before the capture is re-pointed.
+- [x] A hidden frame titled `Zoom Workplace` is no longer treated as the meeting (2026-11-28): after the call
+      ended, Zoom left two hidden `ConfMultiTabContentWndClass` frames behind and `allow_hidden` kept the
+      recording alive — 80 minutes / 4.16 GB of black. Home titles are now skipped when hidden, and three
+      consecutive black checks stop the recording and keep the file (`BLACK_STOP_STREAK`).
+
+- [x] The finished file is checked at its **tail** as well as the middle (2026-11-28): `sample_luma(at=…)`
+      silently clamped to `duration/2`, so an 80 s black tail after 89 bright minutes read 255 at every
+      timestamp. Timestamps are now honoured (one second of headroom), `cli` samples the middle and the last 2 s
+      and raises `needs_attention` if either is black, and `launch_obs` defaults to *not* recording.
 
 ## Verification notes
 

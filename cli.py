@@ -24,6 +24,7 @@ from rich.console import Console
 from rich.logging import RichHandler
 from rich.table import Table
 
+import chat
 import invite
 import notify
 import zoom_account
@@ -71,6 +72,7 @@ from store import (
     stop_requested,
 )
 from window_manager import (
+    WindowInfo,
     WindowNotFound,
     close_window,
     current_meeting_window,
@@ -83,6 +85,7 @@ from window_manager import (
     launch_meeting,
     maximize,
     restore_window,
+    show_window,
     to_zoommtg,
 )
 
@@ -202,6 +205,9 @@ DISK_CHECK_INTERVAL = 30.0
 # First capture check a few seconds in (OBS needs a frame or two to start rendering), then periodically.
 BLACK_FIRST_CHECK = 10.0
 BLACK_RECHECK = 60.0
+# Three black checks in a row (~2 min after the first) means the window is gone, not merely recreated: stop and
+# file what was captured rather than writing gigabytes of black (measured 2026-11-28: 80 min / 4.16 GB).
+BLACK_STOP_STREAK = 3
 
 # How many times a crashed OBS is relaunched mid-meeting. Two is enough to survive a bad driver update; beyond
 # that the machine is unhealthy and the parts on disk are the recording.
@@ -266,7 +272,7 @@ def _monitor(
             return EXIT_OK
 
         window = current_meeting_window(
-            extra_classes=extra_classes, title_pattern=title_pattern
+            extra_classes=extra_classes, title_pattern=title_pattern, allow_hidden=True
         )
         if window is None:
             current = None
@@ -342,6 +348,13 @@ def _monitor(
                         log.warning("could not re-point the capture: %s", exc)
                 if on_black is not None:
                     on_black(f"capture black for {black_streak} checks (max luminance {luma})")
+                if black_streak >= BLACK_STOP_STREAK:
+                    log.error(
+                        "capture has been black for %d checks; stopping the recording instead of "
+                        "writing more black frames",
+                        black_streak,
+                    )
+                    return EXIT_OK
             else:
                 if black_streak:
                     log.info("capture is producing frames again (max luminance %s)", luma)
@@ -479,6 +492,7 @@ class SessionResult:
     path: str | None = None
     interrupted: bool = False
     shots_dir: Path | None = None
+    chat_log: Path | None = None
 
 
 def _sweep_empty_recordings(directory: Path, since: datetime) -> int:
@@ -630,6 +644,8 @@ def _record_session(
         return SessionResult(1)
 
     shots_dir = output_path / "_shots" / session_started.strftime("%Y%m%d-%H%M%S")
+    chat_log = chat.ChatLog(output_path / f"{session_started:%Y%m%d-%H%M%S}_chat.txt")
+
     def on_alert(alert) -> None:
         log.error(
             "needs_attention: unhandled Zoom dialog %s %r (shot: %s)",
@@ -657,6 +673,8 @@ def _record_session(
         shots_dir=shots_dir,
         email=email or zoom_account.discover(),
         on_alert=on_alert,
+        chat_config=chat.load_config(),
+        chat_log=chat_log,
     )
     watcher.start()
 
@@ -686,7 +704,6 @@ def _record_session(
             return SessionResult(EXIT_OK, interrupted=True)
 
     controller = ObsController(config)
-    adopted = False
     try:
         controller.connect()
     except ObsError as exc:
@@ -713,23 +730,13 @@ def _record_session(
                 log.error("OBS is not running and obs64.exe could not be found; pass --obs-exe")
                 return SessionResult(EXIT_OBS)
             log.info("OBS is not running; launching %s", exe)
-            process = launch_obs(exe, start_recording=True)
+            launch_obs(exe, start_recording=False)
             try:
                 wait_for_websocket(controller)
             except ObsError as late:
                 controller.close()
-                log.error(
-                    "%s; OBS pid %s was launched and may already be recording "
-                    "— stop it manually",
-                    late,
-                    process.pid,
-                )
+                log.error("%s; OBS was launched but is not recording", late)
                 return SessionResult(EXIT_OBS)
-            adopted = True
-            log.warning(
-                "recording was started by the OBS launch parameters; --output-dir does not "
-                "apply to this file"
-            )
 
     recording_format = controller.recording_format()
     if recording_format and recording_format.lower() in {"mp4", "mov"}:
@@ -739,41 +746,40 @@ def _record_session(
             recording_format,
         )
 
-    recording_started = adopted
+    recording_started = False
     keep_recording = False
     saved_path: str | None = None
     interrupted = False
     exit_code = EXIT_OK
     try:
-        if not adopted:
-            if controller.is_recording():
-                log.error("OBS is already recording; refusing to take over an existing recording")
-                return SessionResult(1)
-            if not controller.ensure_record_dir(output_path):
-                log.warning("OBS keeps its configured recording directory")
-            # mkv is written incrementally, so a crash still leaves a playable file (an mp4 does not — measured
-            # 0 bytes); postprocess remuxes it to mp4 after the stop.
-            controller.ensure_recording_format("mkv")
-            if quality in QUALITY_SIZES:
-                controller.set_video_size(*QUALITY_SIZES[quality])
-            try:
-                scene.prepare(controller.call, window, mic=mic)
-            except Exception as exc:  # noqa: BLE001 - never block a recording on scene setup
-                log.warning(
-                    "could not configure the OBS scene (%s); recording whatever OBS has selected", exc
-                )
-            try:
-                controller.start_record()
-            except ObsError as exc:
-                log.error("could not start the OBS recording: %s", exc)
-                return SessionResult(EXIT_RECORD)
-            except KeyboardInterrupt:
-                # OBS may have accepted StartRecord before the interrupt landed.
-                with suppress(ObsError):
-                    controller.stop_record(timeout=10.0)
-                console.print("[yellow]interrupted while starting the recording[/]")
-                return SessionResult(EXIT_OK, interrupted=True)
-            recording_started = True
+        if controller.is_recording():
+            log.error("OBS is already recording; refusing to take over an existing recording")
+            return SessionResult(1)
+        if not controller.ensure_record_dir(output_path):
+            log.warning("OBS keeps its configured recording directory")
+        # mkv is written incrementally, so a crash still leaves a playable file (an mp4 does not — measured
+        # 0 bytes); postprocess remuxes it to mp4 after the stop.
+        controller.ensure_recording_format("mkv")
+        if quality in QUALITY_SIZES:
+            controller.set_video_size(*QUALITY_SIZES[quality])
+        try:
+            scene.prepare(controller.call, window, mic=mic)
+        except Exception as exc:  # noqa: BLE001 - never block a recording on scene setup
+            log.warning(
+                "could not configure the OBS scene (%s); recording whatever OBS has selected", exc
+            )
+        try:
+            controller.start_record()
+        except ObsError as exc:
+            log.error("could not start the OBS recording: %s", exc)
+            return SessionResult(EXIT_RECORD)
+        except KeyboardInterrupt:
+            # OBS may have accepted StartRecord before the interrupt landed.
+            with suppress(ObsError):
+                controller.stop_record(timeout=10.0)
+            console.print("[yellow]interrupted while starting the recording[/]")
+            return SessionResult(EXIT_OK, interrupted=True)
+        recording_started = True
 
         if max_duration:
             log.info("recording until the meeting ends (safety cap %.0fs)", max_duration)
@@ -804,25 +810,33 @@ def _record_session(
             )
 
         def repair_capture() -> None:
-            """A black frame usually means a minimised or recreated window: un-minimise it, then re-point.
+            """A black frame usually means a minimised, hidden or recreated window: reveal it, then re-point.
 
-            Re-pointing at a minimised window would capture black again, so the restore comes first and the
-            window is looked up again afterwards (restoring can recreate the capture handle).
+            Re-pointing at a window that is not visible would capture black again, so the reveal comes first and
+            the window is looked up again afterwards (revealing can recreate the capture handle). Zoom sometimes
+            hides the meeting window outright instead of minimising it (2026-11-28: two hidden
+            ``ConfMultiTabContentWndClass`` windows, every frame black, and the visible-only lookup found none).
             """
-            target = current_meeting_window(
-                extra_classes=window_classes, title_pattern=title_pattern
-            ) or window
+
+            def live_window() -> WindowInfo | None:
+                return current_meeting_window(
+                    extra_classes=window_classes,
+                    title_pattern=title_pattern,
+                    allow_hidden=True,
+                )
+
+            target = live_window() or window
             if target is None:
                 return
-            if restore_window(target.hwnd):
-                log.info("the meeting window was minimised; restored it")
-                time.sleep(0.4)
-                target = (
-                    current_meeting_window(
-                        extra_classes=window_classes, title_pattern=title_pattern
-                    )
-                    or target
+            revealed = show_window(target.hwnd)
+            restored = restore_window(target.hwnd)
+            if revealed or restored:
+                log.info(
+                    "the meeting window was %s; restored it",
+                    "hidden" if revealed else "minimised",
                 )
+                time.sleep(0.4)
+                target = live_window() or target
             scene.prepare(controller.call, target, mic=mic)
 
         def monitor_once() -> int:
@@ -853,7 +867,7 @@ def _record_session(
             """Relaunch OBS and restart the recording. Returns the new exit code, or ``None`` to stop trying."""
             nonlocal controller, part_index
             alive = current_meeting_window(
-                extra_classes=window_classes, title_pattern=title_pattern
+                extra_classes=window_classes, title_pattern=title_pattern, allow_hidden=True
             )
             if alive is None:
                 log.error("OBS stopped and the meeting window is gone; nothing left to record")
@@ -964,8 +978,11 @@ def _record_session(
                 )
                 saved_path = str(recording.path)
                 picture = postprocess.sample_luma(recording.path)
+                tail = postprocess.sample_luma(
+                    recording.path, at=max(recording.duration_sec - 2.0, 0.0)
+                )
                 log.info(
-                    "recording ready: %s (%.0fs, %.1f MB, video=%s audio=%s, picture=%s%s)",
+                    "recording ready: %s (%.0fs, %.1f MB, video=%s audio=%s, picture=%s%s, tail=%s)",
                     recording.path,
                     recording.duration_sec,
                     recording.size_bytes / 1_000_000,
@@ -973,15 +990,21 @@ def _record_session(
                     recording.has_audio,
                     "unknown" if picture is None else picture,
                     ", remuxed" if recording.remuxed else "",
+                    "unknown" if tail is None else tail,
+                )
+                worst = min(
+                    (value for value in (picture, tail) if value is not None), default=None
                 )
                 if not recording.ok:
                     exit_code = exit_code or EXIT_NO_FILE
-                elif picture is not None and picture <= postprocess.BLACK_FRAME_LUMA:
+                elif worst is not None and worst <= postprocess.BLACK_FRAME_LUMA:
                     # Valid streams, valid duration, black picture: exactly the file that slipped through on
-                    # 2026-11-15 because nothing looked at the frames after the session.
+                    # 2026-11-15 because nothing looked at the frames after the session. The tail is checked
+                    # because a meeting that ends leaves OBS pointed at a dead window (measured 2026-11-28).
                     log.error(
-                        "needs_attention: the finished file is black (max luma %s): %s",
+                        "needs_attention: the finished file is black (max luma %s, tail %s): %s",
                         picture,
+                        tail,
                         recording.path,
                     )
                     notify.send(
@@ -990,7 +1013,7 @@ def _record_session(
                             notify.NEEDS_ATTENTION,
                             meeting=_recording_title(window.title, url, watcher.prejoin_title),
                             path=str(recording.path),
-                            detail=f"recording is black (max luma {picture})",
+                            detail=f"recording is black (max luma {worst})",
                         ),
                     )
             else:
@@ -1002,7 +1025,13 @@ def _record_session(
             _sweep_empty_recordings(output_path, session_started)
         controller.close()
 
-    return SessionResult(exit_code, saved_path, interrupted, shots_dir)
+    return SessionResult(
+        exit_code,
+        saved_path,
+        interrupted,
+        shots_dir,
+        chat_log.path if chat_log.written else None,
+    )
 
 
 def _record_session_awake(**kwargs) -> SessionResult:
@@ -1059,6 +1088,8 @@ def _log_session(
         "path": str(result.path) if result.path else "",
         "detail": "interrupted" if result.interrupted else "",
     }
+    if result.chat_log is not None:
+        record["chat"] = str(result.chat_log)
     written = _write_report(schedule_path, record, result.shots_dir)
     if written is not None:
         record["report"] = str(written)
@@ -2381,6 +2412,8 @@ def runs(schedule_path: str, limit: int, as_json: bool) -> None:
             console.print(f"    -> {record['path']}")
         if record.get("report"):
             console.print(f"    report: {record['report']}")
+        if record.get("chat"):
+            console.print(f"    chat: {record['chat']}")
 
 
 @cli.command("install")

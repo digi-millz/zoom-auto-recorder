@@ -7,11 +7,12 @@ and files an mp4 when the meeting ends.
 Base: `digi-millz/zoom-auto-recorder` @ `59ed3f1` (cloned here). Python 3.13, Click, `obs-websocket-py==1.0`,
 3 815 lines, 85 passing tests. We **extend** it; we do not rewrite it.
 
-> **Status: delivered (2026-11-14).** P1–P5 are implemented and verified against live meetings; the measured
-> evidence (dialog inventory, capture matrix, audio) is in `docs/spikes.md`, the working rules are in `AGENTS.md`.
-> Read the plan for the reasoning; read `docs/spikes.md` for what the machine actually does. P6 operations are
-> implemented too (run history, HTML reports, restart-on-failure, watchdog); what is left needs a live session or
-> is optional — see `TODO.md`.
+> **Status: implemented (2026-11-14), extended since.** P1–P6 code is in place: joining, dialog handling, recording,
+> scheduling, operations, and the health/watchdog scripts; the measured evidence (dialog inventory, capture matrix,
+> audio) is in `docs/spikes.md` and the working rules in `AGENTS.md`. Read the plan for the reasoning. Post-plan
+> additions: in-meeting chat panel + OCR transcript (`chat.py`), per-event microphone, and the logon watchdog.
+> What remains is live acceptance plus three P7 items — auto-leave after a recording, Zoom-native recorder mode,
+> and the consent notice — tracked in `TODO.md`.
 
 ---
 
@@ -26,7 +27,7 @@ in `MACHINE.md`, which is gitignored and replaced per machine. What is tracked i
 | Repo upstream: `digi-millz/zoom-auto-recorder` @ `59ed3f1`, single commit, **no LICENSE** → private use only | `git log`; no `LICENSE*` |
 | Python **3.13**, wherever it is installed — no interpreter path is recorded | `py -3.13 -m venv .venv`; bare `python` is the Microsoft Store stub |
 | `requirements.txt` installs everything the app imports, OCR ladder included | `pip install -r requirements.txt`; `python -c "import ocr; print(ocr.available())"` → `True` |
-| Suite is green on a clean venv (**342 tests** on 2026-11-30) | `.venv\Scripts\python -m unittest discover -s tests -t .` |
+| Suite is green on a clean venv | `.venv\Scripts\python -m unittest discover -s tests -t .` |
 | OBS Studio 28+ with the WebSocket server on 4455, Zoom desktop signed in, ffmpeg on `PATH` | `main.py status`; `main.py record --url … --dry-run` → `preflight OK` |
 | Nothing assumes a DPI, a GPU, a monitor count or a drive letter | coordinates come from capture origins; paths are relative (`AGENTS.md`) |
 

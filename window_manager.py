@@ -27,6 +27,7 @@ log = logging.getLogger(__name__)
 
 SW_RESTORE = 9
 SW_MAXIMIZE = 3
+SW_SHOW = 5
 
 # Zoom window classes as observed on the desktop client.
 PRIMARY_MEETING_CLASSES = frozenset(
@@ -101,16 +102,22 @@ def select_meeting_window(
     *,
     extra_classes: Iterable[str] = (),
     title_pattern=None,
+    allow_hidden: bool = False,
 ) -> WindowInfo | None:
     """Pick the most likely meeting window from *windows*.
 
     The meeting frame class outweighs everything so a pop-out video window
     (which is also titled "Zoom Meeting") can never win; ties break on area.
+
+    *allow_hidden* keeps a meeting window that Zoom has hidden (``ShowWindow(SW_HIDE)``) instead of destroyed.
+    The join path leaves it off — Zoom shows a window before anyone can join — but the recording monitor turns
+    it on, because a hidden meeting window still means the meeting is running (measured 2026-11-28: two hidden
+    ``ConfMultiTabContentWndClass`` windows, capture black, and the recorder could not find the meeting at all).
     """
     best: WindowInfo | None = None
-    best_score = 0
+    best_key: tuple[int, bool, int] = (0, False, 0)
     for window in windows:
-        if not window.visible or not window.title.strip():
+        if (not window.visible and not allow_hidden) or not window.title.strip():
             continue
         if window.cls in EXCLUDED_CLASSES:
             continue
@@ -126,12 +133,19 @@ def select_meeting_window(
         if any(marker in title for marker in MEETING_TITLE_MARKERS):
             score += 1
         if title in HOME_TITLES:
+            # A *hidden* frame titled "Zoom Workplace" is the meeting window Zoom leaves behind after the call;
+            # recording it produces black frames for as long as nobody notices (measured 2026-11-28: 4.16 GB of
+            # black after the meeting ended). A visible one can be the waiting room, which is deliberately kept
+            # recording until the host admits us or --waiting-room-timeout expires.
+            if not window.visible:
+                continue
             score -= 5
         if score <= 0:
             continue
 
-        if best is None or (score, window.area) > (best_score, best.area):
-            best, best_score = window, score
+        key = (score, window.visible, window.area)
+        if key > best_key:
+            best, best_key = window, key
     return best
 
 
@@ -279,6 +293,7 @@ def current_meeting_window(
     *,
     extra_classes: Iterable[str] = (),
     title_pattern=None,
+    allow_hidden: bool = False,
 ) -> WindowInfo | None:
     """Snapshot of the Zoom meeting window right now, or ``None``.
 
@@ -290,6 +305,7 @@ def current_meeting_window(
         iter_windows(process_name),
         extra_classes=extra_classes,
         title_pattern=title_pattern,
+        allow_hidden=allow_hidden,
     )
 
 
@@ -351,6 +367,14 @@ def restore_window(hwnd: int) -> bool:
     _user32.ShowWindow(hwnd, SW_RESTORE)
     return True
 
+
+def show_window(hwnd: int) -> bool:
+    """Make a hidden *hwnd* visible. Returns whether it was hidden."""
+    _require_windows()
+    if _user32.IsWindowVisible(hwnd):
+        return False
+    _user32.ShowWindow(hwnd, SW_SHOW)
+    return True
 
 def maximize(hwnd: int) -> None:
     """Restore, maximise and raise *hwnd* to the foreground (best effort)."""
