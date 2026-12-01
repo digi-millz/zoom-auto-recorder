@@ -75,6 +75,7 @@ class Entry:
     mic: bool = False  # also capture this machine's microphone; remote audio is always captured
     status: str = STATUS_PENDING
     created: str = ""
+    started: str | None = None  # ISO timestamp of the session that is recording this entry
     last_exit_code: int | None = None
     last_path: str | None = None
 
@@ -203,6 +204,18 @@ class ScheduleStore:
     def get(self, entry_id: str) -> Entry | None:
         return next((entry for entry in self.entries if entry.id == entry_id), None)
 
+    def duplicate(self, url: str, start_at: str) -> Entry | None:
+        """The pending entry naming the same meeting at the same canonical start, if any."""
+        canonical = parse_when(start_at).strftime(START_FORMAT)
+        return next(
+            (
+                entry
+                for entry in self.pending()
+                if entry.start == canonical and invite.same_meeting(entry.url, url)
+            ),
+            None,
+        )
+
     # -- mutations (always re-read first) ----------------------------------- #
 
     def add(
@@ -316,6 +329,7 @@ class ScheduleStore:
             entry.mic = _as_bool(changes["mic"])
         # An edit is a re-arm: a finished or missed entry becomes schedulable again.
         entry.status = STATUS_PENDING
+        entry.started = None
         self.save()
         return entry
 
@@ -335,12 +349,15 @@ class ScheduleStore:
         *,
         exit_code: int | None = None,
         path: str | None = None,
+        started: str | None = None,
     ) -> Entry | None:
         self.reload()
         entry = self.get(entry_id)
         if entry is None:
             return None
         entry.status = status
+        if started is not None:
+            entry.started = started
         if exit_code is not None:
             entry.last_exit_code = exit_code
         if path is not None:
@@ -372,6 +389,7 @@ class ScheduleStore:
             return entry
         entry.start = following.strftime(START_FORMAT)
         entry.status = STATUS_PENDING
+        entry.started = None
         self.save()
         return entry
 

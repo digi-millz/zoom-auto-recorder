@@ -21,13 +21,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import invite
+import notify
+import postprocess
 import recurrence
 import teach
 import zoom_account
 from defaults import DEFAULT_TZ
-from obs_controller import is_websocket_reachable
+from obs_controller import (
+    ObsConfig,
+    ObsController,
+    ObsError,
+    is_websocket_reachable,
+)
 from scheduler import ScheduleError, parse_start, runner_needed
-from store import RunnerLock, ScheduleStore, StoreError, request_stop
+from store import (
+    Entry,
+    RunnerLock,
+    ScheduleStore,
+    StoreError,
+    read_runs,
+    request_stop,
+    runs_path,
+    validated_output_dir,
+)
 
 RULES_FILE = Path(__file__).with_name("rules.json")
 
@@ -43,6 +60,7 @@ class UiState:
     output_dir: Path
     log_file: Path
     obs_port: int
+    obs_password: str = ""
     token: str = ""
     obs_cache: tuple[float, bool] | None = None
 
@@ -93,10 +111,270 @@ def default_email(state: UiState, store: ScheduleStore) -> str:
     return store.setting("email") or zoom_account.discover() or ""
 
 
+def local_start(entry: Entry) -> str:
+    """The stored start (wall clock in its own zone) as machine-local wall clock."""
+    moment = parse_start(entry.start)
+    if entry.tz:
+        moment = moment.replace(tzinfo=recurrence.zone(entry.tz))
+    return moment.astimezone().replace(tzinfo=None).strftime("%Y-%m-%d %H:%M")
+
+
+def next_local(entry: Entry, after: datetime | None = None) -> str | None:
+    """When this entry next runs, in machine-local time; ``None`` when the series is exhausted."""
+    spec = (entry.rrule or "").strip() or recurrence.legacy_repeat_to_rrule(entry.repeat)
+    if not spec:
+        return local_start(entry)
+    moment = recurrence.next_start_local(spec, entry.anchor or entry.start, entry.tz, after=after)
+    return moment.strftime("%Y-%m-%d %H:%M") if moment else None
+
+
+def entry_view(entry: Entry) -> dict:
+    """One entry as the page needs it: stored fields plus the machine-local clock."""
+    data = entry.to_dict()
+    data["start_local"] = local_start(entry)
+    return data
+
+
+def calendar_stamp(value: str | None) -> dict | None:
+    """``"<iso>|<added>"`` from settings -> ``{at, added}`` (a damaged value is ignored)."""
+    if not value:
+        return None
+    at, _, added = value.partition("|")
+    if not at:
+        return None
+    try:
+        count = int(added)
+    except ValueError:
+        count = 0
+    return {"at": at, "added": count}
+
+
+def _normal(path: Path) -> str:
+    try:
+        return os.path.normcase(str(path.resolve()))
+    except OSError:
+        return os.path.normcase(str(path.absolute()))
+
+
+def run_files(state: UiState) -> dict[str, Path]:
+    """Files the run log names — recordings, reports and chat transcripts — by normalised path."""
+    known: dict[str, Path] = {}
+    for record in read_runs(state.schedule_path, limit=0):
+        for key in ("path", "report", "chat"):
+            value = str(record.get(key) or "").strip()
+            if value:
+                known[_normal(Path(value))] = Path(value)
+    return known
+
+
+def allowed_file(state: UiState, raw: str, suffixes: set[str] | None = None) -> Path | None:
+    """A path the run log mentioned, still on disk, optionally restricted by suffix."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    path = run_files(state).get(_normal(Path(text)))
+    if path is None or not path.is_file():
+        return None
+    if suffixes is not None and path.suffix.lower() not in suffixes:
+        return None
+    return path
+
+
+def runs_payload(state: UiState, limit: int = 10) -> dict:
+    """Recent runs, plus the facts the page cannot derive (size, whether the file still exists)."""
+    records = read_runs(state.schedule_path, limit=max(0, min(500, limit)))
+    runs = []
+    for record in records:
+        item = dict(record)
+        raw = str(record.get("path") or "")
+        path = Path(raw) if raw else None
+        try:
+            item["size"] = path.stat().st_size if path is not None and path.is_file() else None
+        except OSError:
+            item["size"] = None
+        runs.append(item)
+    return {"runs": runs, "file": str(runs_path(state.schedule_path))}
+
+
+def verify_payload(state: UiState, raw: str) -> dict:
+    """ffprobe verdict for a recording the run log names."""
+    path = allowed_file(state, raw, {".mp4", ".mkv"})
+    if path is None:
+        raise ValueError("not a recording from the run history")
+    payload = postprocess.probe_payload(path)
+    if payload is None:
+        raise ValueError(f"ffprobe could not read {path}")
+    verdict = postprocess.assess(payload)
+    return {
+        "file": str(path),
+        "ok": verdict.ok,
+        "problems": list(verdict.problems),
+        "duration": round(verdict.duration, 1),
+        "video_streams": verdict.video_streams,
+        "audio_streams": verdict.audio_streams,
+        "width": verdict.width,
+        "height": verdict.height,
+    }
+
+
+def reveal_file(state: UiState, raw: str) -> Path:
+    """Show a known recording's folder in Explorer with the file selected."""
+    path = allowed_file(state, raw)
+    if path is None:
+        raise ValueError("not a file from the run history")
+    if os.name == "nt":
+        subprocess.Popen(["explorer", f"/select,{path}"])
+    else:
+        subprocess.Popen(["xdg-open", str(path.parent)])
+    return path
+
+
+def peek_payload(state: UiState) -> dict:
+    """One PNG of OBS's program scene, for the "is the capture black?" check."""
+    from obswebsocket import requests
+
+    controller = ObsController(ObsConfig(port=state.obs_port, password=state.obs_password))
+    image = ""
+    scene = ""
+    try:
+        controller.connect()
+        scene = controller.call(requests.GetCurrentProgramScene()).getCurrentProgramSceneName()
+        shot = controller.call(
+            requests.GetSourceScreenshot(sourceName=scene, imageFormat="png")
+        )
+        image = str(shot.getImageData() or "")
+    finally:
+        controller.close()
+    if image and not image.startswith("data:"):
+        image = "data:image/png;base64," + image
+    return {"scene": scene, "image": image}
+
+
+def invite_payload(text: str) -> dict:
+    """What the invite parser understood, so the form can prefill from a paste."""
+    found = invite.parse(text)
+    return {
+        "url": found.url,
+        "meeting_id": found.meeting_id,
+        "passcode": found.passcode,
+        "host": found.host,
+    }
+
+
+def validate_payload(payload: dict) -> dict:
+    """Per-field validation for the add/edit form; no ``errors`` means every field is usable."""
+    errors: dict[str, str] = {}
+    url = str(payload.get("url") or "").strip()
+    if url and invite.parse(url).url is None:
+        errors["url"] = "no Zoom meeting ID or join link in that text"
+    when = str(payload.get("when") or "").strip()
+    if when:
+        try:
+            parse_start(when)
+        except ScheduleError as exc:
+            errors["when"] = str(exc)
+    tz = str(payload.get("tz") or "").strip()
+    if tz:
+        try:
+            recurrence.zone(tz)
+        except ScheduleError as exc:
+            errors["tz"] = str(exc)
+    folder = str(payload.get("output_dir") or "").strip()
+    if folder:
+        try:
+            validated_output_dir(folder)
+        except ScheduleError as exc:
+            errors["output_dir"] = str(exc)
+    email = str(payload.get("email") or "").strip()
+    if email and ("@" not in email or email.endswith("@")):
+        errors["email"] = f"{email!r} is not an email address"
+    return {"ok": not errors, "errors": errors}
+
+
+def rules_payload() -> dict:
+    data = teach.load(RULES_FILE)
+    rules = [rule for rule in data.get("rules") or [] if isinstance(rule, dict)]
+    return {"file": str(RULES_FILE), "deny": list(data.get("deny") or []), "rules": rules}
+
+
+def disable_rule(name: str) -> dict:
+    """Remove one rule from ``rules.json`` (with a ``.bak`` copy); defaults in code are unaffected."""
+    path = Path(RULES_FILE)
+    data = teach.load(path)
+    rules = [rule for rule in data.get("rules") or [] if isinstance(rule, dict)]
+    kept = [rule for rule in rules if rule.get("name") != name]
+    if len(kept) == len(rules):
+        raise ValueError(f"no rule {name!r} in {path.name}")
+    if path.exists():
+        path.with_name(path.name + ".bak").write_bytes(path.read_bytes())
+    data["rules"] = kept
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    return rules_payload()
+
+
+def sync_calendar(store: ScheduleStore, url: str, output_dir: Path) -> int:
+    """Import a feed through the runner's own code path (one parser, one dedupe rule)."""
+    from cli import _sync_calendar
+
+    return _sync_calendar(store, url, output_dir)
+
+
+def import_now(state: UiState, payload: dict) -> dict:
+    store = ScheduleStore(state.schedule_path)
+    url = str(payload.get("url") or store.setting("calendar_url") or "").strip()
+    if not url:
+        raise ValueError("no calendar feed URL is configured")
+    added = sync_calendar(store, url, output_dir_for(state, store))
+    at = datetime.now().isoformat(timespec="seconds")
+    store.set_setting("last_calendar_import", f"{at}|{added}")
+    return {"added": added, "at": at, "url": url}
+
+
+def webhook_test(state: UiState) -> bool:
+    store = ScheduleStore(state.schedule_path)
+    url = store.setting("notify_url") or ""
+    if not url:
+        raise ValueError("no notification webhook is configured")
+    event = notify.Event(
+        kind=notify.DONE,
+        meeting="test",
+        detail="test notification from the zoom-recorder UI",
+    )
+    return notify.send(url, event)
+
+
+def record_now(state: UiState, entry_id: str) -> dict:
+    """Make an entry due now and start the runner if it is not alive."""
+    store = ScheduleStore(state.schedule_path)
+    entry = store.get(entry_id)
+    if entry is None:
+        raise KeyError(entry_id)
+    if entry.rrule or entry.repeat:
+        raise ValueError("a repeating entry cannot be started on demand; edit its start instead")
+    entry = store.update(entry_id, start_at=datetime.now().strftime("%Y-%m-%d %H:%M"))
+    pid = RunnerLock(state.schedule_path).owner_pid()
+    if not pid:
+        try:
+            pid = start_runner(state)
+        except RuntimeError:
+            pid = RunnerLock(state.schedule_path).owner_pid()
+    return {"entry": entry.to_dict(), "pid": pid}
+
+
 def status_payload(state: UiState) -> dict:
     store = ScheduleStore(state.schedule_path)
     pending = store.pending()
     pid = RunnerLock(store.path).owner_pid()
+    next_entry = pending[0] if pending else None
+    next_payload = None
+    if next_entry is not None:
+        next_payload = entry_view(next_entry)
+        next_payload["next_local"] = next_local(next_entry)
+    running = next(
+        (entry_view(entry) for entry in store.entries if entry.status == "running"), None
+    )
     return {
         "schedule": str(store.path),
         "output_dir": str(output_dir_for(state, store)),
@@ -105,14 +383,16 @@ def status_payload(state: UiState) -> dict:
         "default_email": default_email(state, store),
         "notify_url": store.setting("notify_url") or "",
         "calendar_url": store.setting("calendar_url") or "",
+        "last_calendar_import": calendar_stamp(store.setting("last_calendar_import")),
         "runner_pid": pid,
         # Same predicate the CLI uses, so the chip and `main.py status` cannot disagree.
         "runner_needed": bool(pending) and runner_needed(pending[0].start_at, datetime.now(), pid),
         "obs_reachable": _obs_reachable(state),
         "obs_port": state.obs_port,
         "now": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "next": pending[0].to_dict() if pending else None,
-        "entries": [entry.to_dict() for entry in store.sorted_entries()],
+        "next": next_payload,
+        "entries": [entry_view(entry) for entry in store.sorted_entries()],
+        "recording": running,
     }
 
 def occurrences_payload(state: UiState, month: str) -> dict:
@@ -341,6 +621,32 @@ class UiHandler(BaseHTTPRequestHandler):
                 200,
                 {"path": str(self.state.log_file), "text": log_tail(self.state.log_file, wanted)},
             )
+        elif path == "/api/runs":
+            if not self._guard():
+                return
+            query = parse_qs(parsed.query)
+            try:
+                wanted = int((query.get("limit") or ["10"])[0])
+            except ValueError:
+                wanted = 10
+            try:
+                self._send_json(200, runs_payload(self.state, wanted))
+            except StoreError as exc:
+                self._send_json(500, {"error": str(exc)})
+        elif path == "/api/rules":
+            if not self._guard():
+                return
+            self._send_json(200, rules_payload())
+        elif path == "/api/artefact":
+            # A new tab cannot send X-Auth-Token, so this route takes ?t= like the screenshots.
+            if not self._host_ok() or not self._origin_ok():
+                self._send_json(403, {"error": "forbidden"})
+                return
+            supplied = (parse_qs(parsed.query).get("t") or [""])[0]
+            if not secrets.compare_digest(supplied, self.state.token):
+                self._send_json(401, {"error": "missing or invalid token"})
+                return
+            self._send_artefact((parse_qs(parsed.query).get("path") or [""])[0])
         elif path == "/api/shots":
             if not self._guard():
                 return
@@ -386,6 +692,16 @@ class UiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/entries":
             self._add_entry(payload)
+        elif path.startswith("/api/entries/") and path.endswith("/record-now"):
+            entry_id = path[len("/api/entries/") : -len("/record-now")]
+            try:
+                self._send_json(200, record_now(self.state, entry_id))
+            except KeyError:
+                self._send_json(404, {"error": f"no entry {entry_id}"})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except (RuntimeError, StoreError) as exc:
+                self._send_json(500, {"error": str(exc)})
         elif path.startswith("/api/entries/"):
             self._update_entry(path[len("/api/entries/") :], payload)
         elif path == "/api/preview":
@@ -415,6 +731,47 @@ class UiHandler(BaseHTTPRequestHandler):
                 return
             log.info("taught rule %s", rule["name"])
             self._send_json(201, {"rule": rule})
+        elif path == "/api/verify":
+            try:
+                self._send_json(200, verify_payload(self.state, str(payload.get("path") or "")))
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except OSError as exc:
+                self._send_json(500, {"error": str(exc)})
+        elif path == "/api/reveal":
+            try:
+                shown = reveal_file(self.state, str(payload.get("path") or ""))
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except OSError as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
+            self._send_json(200, {"revealed": str(shown)})
+        elif path == "/api/peek":
+            try:
+                self._send_json(200, peek_payload(self.state))
+            except (ObsError, OSError, RuntimeError) as exc:
+                self._send_json(503, {"error": str(exc)})
+        elif path == "/api/parse-invite":
+            self._send_json(200, invite_payload(str(payload.get("text") or "")))
+        elif path == "/api/validate":
+            self._send_json(200, validate_payload(payload))
+        elif path == "/api/rules/disable":
+            try:
+                self._send_json(200, disable_rule(str(payload.get("name") or "")))
+            except (OSError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+        elif path == "/api/import-now":
+            try:
+                self._send_json(200, import_now(self.state, payload))
+            except (OSError, StoreError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+        elif path == "/api/test-webhook":
+            try:
+                self._send_json(200, {"sent": webhook_test(self.state)})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
         else:
             self._send_json(404, {"error": "not found"})
         return
@@ -470,6 +827,29 @@ class UiHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_artefact(self, raw: str) -> None:
+        """Serve a run report or chat transcript the run log names; nothing else."""
+        path = allowed_file(self.state, raw, {".html", ".txt"})
+        if path is None:
+            self._send_json(404, {"error": "not found"})
+            return
+        try:
+            body = path.read_bytes()
+        except OSError:
+            self._send_json(404, {"error": "not found"})
+            return
+        content_type = (
+            "text/html; charset=utf-8"
+            if path.suffix.lower() == ".html"
+            else "text/plain; charset=utf-8"
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _add_entry(self, payload: dict) -> None:
         url = str(payload.get("url") or "").strip()
         when = str(payload.get("when") or "").strip()
@@ -490,6 +870,13 @@ class UiHandler(BaseHTTPRequestHandler):
             return
         try:
             store = ScheduleStore(self.state.schedule_path)
+            duplicate = store.duplicate(url, when)
+            if duplicate is not None:
+                self._send_json(
+                    409,
+                    {"error": f"already scheduled as {duplicate.id}", "entry": duplicate.id},
+                )
+                return
             entry = store.add(
                 url=url,
                 start_at=when,
@@ -598,6 +985,7 @@ def make_server(
     output_dir: str | Path,
     log_file: str | Path | None = None,
     obs_port: int = 4455,
+    obs_password: str = "",
     host: str = "127.0.0.1",
     port: int = 0,
 ) -> UiServer:
@@ -606,6 +994,7 @@ def make_server(
         output_dir=Path(output_dir).expanduser().resolve(),
         log_file=Path(log_file or "./recordings/runner.log").expanduser().resolve(),
         obs_port=obs_port,
+        obs_password=obs_password,
         token=secrets.token_urlsafe(24),
     )
     return UiServer((host, port), state)
@@ -617,6 +1006,7 @@ def serve(
     output_dir: str | Path,
     log_file: str | Path | None = None,
     obs_port: int = 4455,
+    obs_password: str = "",
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
@@ -627,6 +1017,7 @@ def serve(
             output_dir=output_dir,
             log_file=log_file,
             obs_port=obs_port,
+            obs_password=obs_password,
             host=host,
             port=port,
         )

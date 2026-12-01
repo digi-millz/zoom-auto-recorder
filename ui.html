@@ -133,9 +133,46 @@
   #toast { position: fixed; right: 18px; bottom: 18px; max-width: 380px; display: grid; gap: 8px; }
   .toast { background: var(--surface); border: 1px solid var(--err); color: var(--fg);
            border-radius: 8px; padding: 10px 12px; font-size: 13px; box-shadow: 0 6px 24px #0003; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+             overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  .skip { position: absolute; left: -9999px; top: 0; z-index: 10;
+          background: var(--surface); border: 1px solid var(--accent); padding: 8px 12px; }
+  .skip:focus { left: 12px; top: 12px; }
+  a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible,
+  textarea:focus-visible, .day:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #banner { display: flex; gap: 10px; align-items: center; margin: 10px 22px 0;
+            padding: 10px 12px; border: 1px solid var(--err); color: var(--err);
+            background: var(--surface); border-radius: 8px; }
+  #banner[hidden] { display: none; }
+  .field-error { color: var(--err); font-size: 12px; display: block; }
+  .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .badge-when { color: var(--muted); font-size: 11px; display: block; }
+  .runs-table td { vertical-align: top; }
+  .ok { color: var(--ok); }
+  .bad { color: var(--err); }
+  .log-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+           color: var(--fg); max-width: min(900px, 92vw); }
+  dialog::backdrop { background: #0008; }
+  dialog img { max-width: 100%; height: auto; display: block; border: 1px solid var(--border); }
+  .dialog-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .dialog-head h2 { flex: 1; margin: 0; }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+  @media (max-width: 700px) {
+    main { padding: 12px; }
+    .entries table, .entries thead, .entries tbody, .entries tr, .entries td { display: block; }
+    .entries thead { display: none; }
+    .entries tr { border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+                  margin-bottom: 8px; }
+    .entries td { border: 0; padding: 3px 0; max-width: none; white-space: normal;
+                  overflow: visible; }
+    .entries td.link { max-width: none; }
+    .entries td::before { content: attr(data-label) " "; color: var(--muted); font-size: 11px; }
+  }
 </style>
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 <header>
   <h1>Zoom recorder</h1>
   <div id="chips">
@@ -143,15 +180,21 @@
     <span class="chip" id="chip-obs">OBS: <b>?</b></span>
     <span class="chip" id="chip-next">next: <b>?</b></span>
     <span class="chip" id="chip-eta"></span>
-    <span class="chip" id="chip-rec">recording: <b>none</b></span>
+    <span class="chip" id="chip-rec">recording: <b id="chip-rec-name">none</b><span id="chip-rec-time"></span></span>
   </div>
   <div class="actions">
     <button id="btn-start" class="primary">Start runner</button>
     <button id="btn-stop">Stop runner</button>
+    <button id="btn-peek" title="Screenshot OBS's program scene">Peek</button>
   </div>
 </header>
 
-<main>
+<div id="banner" role="alert" hidden>
+  <span id="banner-text"></span>
+  <button type="button" id="banner-close">Dismiss</button>
+</div>
+
+<main id="main">
   <section class="card">
     <div class="cal-head">
       <button id="cal-prev" aria-label="previous month">‹</button>
@@ -167,10 +210,19 @@
     <form id="add-form">
       <div class="row">
         <label>Date <input type="date" id="f-date" required></label>
-        <label>Time <input type="time" id="f-time" value="10:00" required></label>
+        <label>Time <input type="time" id="f-time" required></label>
+      </div>
+      <p class="hint" id="f-past" hidden></p>
+      <label>Paste an invitation
+        <input type="text" id="f-invite" placeholder="link, or 'Meeting ID: … Passcode: …'" spellcheck="false">
+      </label>
+      <div class="actions">
+        <button type="button" id="btn-invite">Read invite</button>
+        <span class="hint" id="f-invite-info"></span>
       </div>
       <label>Zoom link
         <input type="text" id="f-url" placeholder="https://us06web.zoom.us/j/85091120436" required>
+        <span class="field-error" id="err-url"></span>
       </label>
       <label>Note <input type="text" id="f-note" placeholder="optional"></label>
       <div class="row tz-row">
@@ -212,6 +264,7 @@
             <option value="Australia/Sydney">Sydney</option>
             <option value="Pacific/Auckland">Auckland</option>
           </datalist>
+        <span class="field-error" id="err-tz"></span>
         </label>
       </div>
       <div class="days" id="f-days">
@@ -231,16 +284,19 @@
             <option value="count">after N times</option>
           </select>
         </label>
-        <label>&nbsp;<input type="date" id="f-until"></label>
+        <label id="f-until-label">Ends on <input type="date" id="f-until"></label>
       </div>
       <label id="f-countrow" hidden>Times <input type="number" id="f-count" min="1" max="99" value="10"></label>
       <label id="f-rrule-row" hidden>Custom rule
         <input type="text" id="f-rrule" placeholder="FREQ=MONTHLY;BYDAY=1WE" spellcheck="false">
       </label>
       <p class="hint" id="f-preview">No repeat selected.</p>
-      <label>Save this one to <input type="text" id="f-folder" placeholder="optional: overrides the folder below" spellcheck="false"></label>
+      <label>Save this one to <input type="text" id="f-folder" placeholder="optional: overrides the folder below" spellcheck="false">
+        <span class="field-error" id="err-folder"></span>
+      </label>
       <label>Zoom email
         <input type="text" id="f-email" placeholder="default: set below" spellcheck="false">
+        <span class="field-error" id="err-email"></span>
       </label>
       <p class="hint">Only used if Zoom asks "Enter your email and name" before the meeting.</p>
       <label class="checkline"><input type="checkbox" id="f-mic"> Also record my microphone
@@ -261,12 +317,28 @@
       <label><input type="checkbox" id="show-all"> show finished</label>
     </div>
     <table>
+      <caption class="sr-only">Scheduled meetings</caption>
       <thead>
         <tr><th>When</th><th>Status</th><th>Note</th><th>Link</th><th>File</th><th></th></tr>
       </thead>
       <tbody id="rows"></tbody>
     </table>
     <div class="empty" id="empty" hidden>Nothing scheduled.</div>
+  </section>
+
+  <section class="card wide" id="runs-card">
+    <div class="entries-head">
+      <h2>Recent runs</h2>
+      <span class="hint" id="runs-path"></span>
+    </div>
+    <table class="runs-table">
+      <caption class="sr-only">Recent recording runs</caption>
+      <thead>
+        <tr><th>When</th><th>Status</th><th>Length</th><th>Size</th><th>File</th><th></th></tr>
+      </thead>
+      <tbody id="run-rows"></tbody>
+    </table>
+    <div class="empty" id="runs-empty" hidden>No runs recorded yet.</div>
   </section>
 
   <section class="card wide" id="settings-card">
@@ -287,6 +359,10 @@
           placeholder="https://calendar.google.com/…/basic.ics" spellcheck="false"></label>
       </div>
       <button type="submit" class="primary">Save settings</button>
+      <div class="actions">
+        <button type="button" id="btn-import">Import feed now</button>
+        <button type="button" id="btn-webhook">Test webhook</button>
+      </div>
     </form>
     <p class="hint">Where finished <code>.mp4</code> files go (a relative path resolves against the app
       folder; it is created if missing; events that set their own folder ignore it), the address typed into
@@ -295,6 +371,7 @@
       an iCal feed the runner re-imports every 15 minutes — a Google Calendar "secret address in iCal format"
       needs no OAuth. Currently: <b id="out-current">…</b> · email <b id="email-current">…</b> ·
       webhook <b id="notify-current">…</b> · calendar <b id="calendar-current">…</b></p>
+    <p class="hint" id="calendar-last"></p>
   </section>
 
   <section class="card wide" id="teach-card">
@@ -303,6 +380,8 @@
       recognise, pick where it belongs, and the rule is appended to <code>rules.json</code> — the recorder never
       clicks a label it was not told about.</p>
     <div id="teach-list"><p class="hint">No unmatched dialogs on record.</p></div>
+    <h2>Rules in rules.json</h2>
+    <div id="rules-list"><p class="hint">Loading rules…</p></div>
   </section>
 
   <section class="card wide" id="log-card">
@@ -311,11 +390,37 @@
       <label><input type="checkbox" id="log-follow" checked> follow</label>
       <code id="log-path"></code>
     </div>
+      <div class="log-tools">
+        <label><input type="checkbox" id="log-errors"> errors only</label>
+        <button type="button" id="log-pause">Pause</button>
+        <button type="button" id="log-latest">Latest</button>
+        <button type="button" id="log-download">Download</button>
+      </div>
     <pre id="log-pre">run the runner to see activity here.</pre>
   </section>
 </main>
 
-<div id="toast"></div>
+<dialog id="peek-dialog">
+  <div class="dialog-head">
+    <h2>OBS program scene</h2>
+    <button type="button" data-close>Close</button>
+  </div>
+  <p class="hint" id="peek-scene"></p>
+  <img id="peek-img" alt="OBS program scene screenshot">
+  <div class="actions">
+    <button type="button" id="peek-refresh">Refresh</button>
+  </div>
+</dialog>
+
+<dialog id="detail-dialog">
+  <div class="dialog-head">
+    <h2 id="detail-title">Entry</h2>
+    <button type="button" data-close>Close</button>
+  </div>
+  <div id="detail-body"></div>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
 
 <script>
 "use strict";
@@ -327,12 +432,24 @@ let snapshot = null;
 let view = new Date();
 view.setDate(1);
 
-function toast(message) {
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+function scrollTo(node) {
+  if (node) node.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth", block: "center" });
+}
+function toast(message, isError) {
   const node = document.createElement("div");
   node.className = "toast";
+  node.setAttribute("role", isError ? "alert" : "status");
   node.textContent = message;
   $("toast").appendChild(node);
   setTimeout(() => node.remove(), 6000);
+}
+function showError(message) {
+  $("banner-text").textContent = message;
+  $("banner").hidden = false;
+}
+function clearError() {
+  $("banner").hidden = true;
 }
 
 function parseStart(text) {
@@ -357,20 +474,28 @@ function fmtEta(ms) {
 }
 
 function updateEta() {
-  if (!snapshot || !snapshot.next) {
+  const next = snapshot && snapshot.next;
+  if (!next) {
     $("chip-eta").textContent = "";
-    return;
+  } else {
+    const p = parseStart(next.next_local || next.start);
+    if (!p) {
+      $("chip-eta").textContent = "";
+    } else {
+      const target = new Date(p.y, p.mo - 1, p.d, p.h, p.mi);
+      const ms = target - Date.now();
+      $("chip-eta").textContent = ms > 0 ? `in ${fmtEta(ms)}` : "due now";
+    }
   }
-  const p = parseStart(snapshot.next.start);
-  if (!p) { $("chip-eta").textContent = ""; return; }
-  const target = new Date(p.y, p.mo - 1, p.d, p.h, p.mi);
-  const ms = target - Date.now();
-  $("chip-eta").textContent = ms > 0 ? `in ${fmtEta(ms)}` : "due now";
+  const started = snapshot && snapshot.recording && snapshot.recording.started;
+  const since = started ? new Date(started) : null;
+  $("chip-rec-time").textContent =
+    since && !Number.isNaN(since.getTime()) ? ` · ${fmtEta(Date.now() - since)}` : "";
 }
 
 function renderChips() {
   const pid = snapshot.runner_pid;
-  const running = (snapshot.entries || []).find((entry) => entry.status === "running");
+  const running = snapshot.recording;
   const needed = !!snapshot.runner_needed;
   $("chip-runner").classList.toggle("bad", needed);
   $("chip-runner").title = needed
@@ -378,12 +503,22 @@ function renderChips() {
     : "";
   $("chip-runner").innerHTML = `runner: <b>${pid ? "pid " + pid : needed ? "needed" : "stopped"}</b>`;
   $("chip-obs").innerHTML = `OBS: <b>${snapshot.obs_reachable ? "reachable" : "unreachable"}</b>`;
-  $("chip-next").innerHTML = snapshot.next
-    ? `next: <b>${snapshot.next.start}</b>`
+  $("chip-obs").title = snapshot.obs_reachable
+    ? ""
+    : "Start OBS Studio and enable Tools → WebSocket Server Settings (port " + snapshot.obs_port + ").";
+  const next = snapshot.next;
+  $("chip-next").innerHTML = next
+    ? `next: <b>${next.next_local || next.start}</b>`
     : "next: <b>nothing pending</b>";
-  $("chip-rec").innerHTML = `recording: <b>${running ? (running.note || running.url) : "none"}</b>`;
+  if (next && next.tz && next.start_local !== (next.next_local || next.start)) {
+    $("chip-next").title = `${next.start} ${next.tz} · your time ${next.start_local}`;
+  } else {
+    $("chip-next").title = "";
+  }
+  $("chip-rec-name").textContent = running ? (running.note || running.url) : "none";
   $("btn-start").disabled = !!pid;
   $("btn-stop").disabled = !pid;
+  $("btn-peek").disabled = !snapshot.obs_reachable;
   updateEta();
 }
 
@@ -419,8 +554,15 @@ async function occurrencesFor(month) {
 const monthKey = (day) =>
   `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}`;
 
-async function renderCalendar() {
+let calendarKey = "";
+let calendarGen = 0;
+async function renderCalendar(force) {
+  const signature = `${monthKey(view)}|${scheduleDigest()}|${(snapshot.entries || [])
+    .map((entry) => entry.status)
+    .join(",")}`;
   const grid = $("cal-grid");
+  if (!force && signature === calendarKey && grid.childElementCount) return;
+  const gen = ++calendarGen;
   grid.textContent = "";
   $("cal-title").textContent = view.toLocaleDateString(undefined, { month: "long", year: "numeric" });
 
@@ -452,6 +594,7 @@ async function renderCalendar() {
     }
     toast(`calendar: ${err.message} — restart the UI process to pick up the occurrences endpoint`);
   }
+  if (gen !== calendarGen) return;
 
   for (const label of ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]) {
     const node = document.createElement("div");
@@ -498,11 +641,11 @@ async function renderCalendar() {
       if (dayItems.length === 1) {
         // One event on this day: open it. A repeat opens its series, whose first start is what the form shows.
         startEdit(dayItems[0].entry);
-        $("add-form").scrollIntoView({ behavior: "smooth", block: "center" });
+        scrollTo($("add-form"));
         return;
       }
       if (dayItems.length > 1) {
-        $("rows").scrollIntoView({ behavior: "smooth", block: "center" });
+        scrollTo($("rows"));
         toast(`${dayItems.length} events on ${key} — pick one below to edit or see its file`);
         return;
       }
@@ -510,6 +653,7 @@ async function renderCalendar() {
     });
     grid.appendChild(cell);
   }
+  if (gen === calendarGen) calendarKey = signature;
 }
 
 function statusPill(status) {
@@ -519,14 +663,18 @@ function statusPill(status) {
   return node;
 }
 
+let entriesKey = "";
 function renderEntries() {
   const showAll = $("show-all").checked;
-  const rows = $("rows");
-  rows.textContent = "";
-
   const entries = (snapshot.entries || []).filter(
     (entry) => showAll || entry.status === "pending" || entry.status === "running"
   );
+  const signature = JSON.stringify(entries) + `|${showAll}`;
+  if (signature === entriesKey) return;
+  entriesKey = signature;
+
+  const rows = $("rows");
+  rows.textContent = "";
   $("empty").hidden = entries.length > 0;
   if (!entries.length) {
     $("empty").textContent = showAll ? "Nothing scheduled." : "No pending events.";
@@ -537,7 +685,17 @@ function renderEntries() {
 
     const when = document.createElement("td");
     when.className = "when";
+    when.dataset.label = "When";
     when.textContent = entry.start;
+    const local =
+      entry.start_local && entry.start_local !== entry.start ? entry.start_local : "";
+    if (local || entry.tz) {
+      const clock = document.createElement("small");
+      clock.className = "badge-when";
+      clock.textContent = local ? `your time ${local}` : entry.tz;
+      clock.title = entry.tz ? `${entry.start} ${entry.tz}` : "";
+      when.appendChild(clock);
+    }
     const repeatSpec = entry.rrule || LEGACY_RULES[(entry.repeat || "").toLowerCase()] || "";
     if (entry.rrule || entry.repeat) {
       const badge = document.createElement("small");
@@ -547,14 +705,17 @@ function renderEntries() {
     }
 
     const status = document.createElement("td");
+    status.dataset.label = "Status";
     status.appendChild(statusPill(entry.status));
 
     const note = document.createElement("td");
     note.className = "note";
+    note.dataset.label = "Note";
     note.textContent = entry.note || "";
 
     const link = document.createElement("td");
     link.className = "link";
+    link.dataset.label = "Link";
     const anchor = document.createElement("a");
     anchor.href = entry.url;
     anchor.target = "_blank";
@@ -565,18 +726,37 @@ function renderEntries() {
 
     const file = document.createElement("td");
     file.className = "file";
+    file.dataset.label = "File";
     file.textContent = entry.last_path || "";
     file.title = entry.last_path || "";
 
     const actions = document.createElement("td");
-    actions.className = "actions";
+    actions.className = "actions row-actions";
+    const context = entry.note || entry.start;
     const edit = document.createElement("button");
     edit.textContent = "Edit";
+    edit.setAttribute("aria-label", `Edit ${context}`);
     edit.addEventListener("click", () => startEdit(entry));
+    const duplicate = document.createElement("button");
+    duplicate.textContent = "Duplicate";
+    duplicate.setAttribute("aria-label", `Duplicate ${context}`);
+    duplicate.addEventListener("click", () => duplicateEntry(entry));
+    const details = document.createElement("button");
+    details.textContent = "Details";
+    details.setAttribute("aria-label", `Details for ${context}`);
+    details.addEventListener("click", () => showDetails(entry));
     const remove = document.createElement("button");
     remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove ${context}`);
     remove.addEventListener("click", () => removeEntry(entry.id));
-    actions.append(edit, remove);
+    actions.append(edit, duplicate, details, remove);
+    if (entry.status === "pending" && !entry.rrule && !entry.repeat) {
+      const now = document.createElement("button");
+      now.textContent = "Record now";
+      now.setAttribute("aria-label", `Record ${context} now`);
+      now.addEventListener("click", () => recordNow(entry));
+      actions.append(now);
+    }
 
     tr.append(when, status, note, link, file, actions);
     rows.appendChild(tr);
@@ -630,7 +810,15 @@ function renderPaths() {
   if ($("out-current")) $("out-current").textContent = folder;
   if ($("email-current")) $("email-current").textContent = email || "not set";
   if ($("notify-current")) $("notify-current").textContent = webhook || "off";
-  if ($("calendar-current")) $("calendar-current").textContent = calendar ? "syncing" : "off";
+  if ($("calendar-current")) $("calendar-current").textContent = calendar ? "on" : "off";
+  const stamp = snapshot.last_calendar_import;
+  if ($("calendar-last")) {
+    $("calendar-last").textContent = stamp
+      ? `Last import ${String(stamp.at).replace("T", " ")} — added ${stamp.added}.`
+      : calendar
+        ? "No import recorded since this setting was saved."
+        : "";
+  }
   const folderInput = $("f-output");
   if (folderInput && document.activeElement !== folderInput && !folderInput.dataset.dirty) {
     folderInput.value = folder;
@@ -661,8 +849,11 @@ async function refresh() {
     applyDefaultTz();
     renderLog();
     renderTeach();
+    renderRuns();
+    renderRules();
+    clearError();
   } catch (err) {
-    toast(err.message);
+    showError(`live refresh failed: ${err.message}`);
   }
 }
 
@@ -670,6 +861,7 @@ let editingId = null;
 
 function exitEdit() {
   editingId = null;
+  formDirty = false;
   $("btn-save").textContent = "Add event";
   $("btn-cancel").hidden = true;
   $("f-url").value = "";
@@ -812,7 +1004,7 @@ function updateRepeatUI() {
   $("f-endrow").hidden = freq === "once" || freq === "custom";
   $("f-rrule-row").hidden = freq !== "custom";
   $("f-countrow").hidden = $("f-end").value !== "count";
-  $("f-until").closest("label").hidden = $("f-end").value !== "until";
+  $("f-until-label").hidden = $("f-end").value !== "until";
   schedulePreview();
 }
 
@@ -844,25 +1036,38 @@ async function renderPreview() {
 }
 
 async function renderLog() {
-  if (!$("log-follow").checked) return;
+  if (logPaused || !$("log-follow").checked) return;
   try {
-    const data = await api("/api/log?lines=250");
+    const data = await api("/api/log?lines=400");
     $("log-path").textContent = data.path || "";
     const pre = $("log-pre");
-    if (pre.textContent !== data.text) {
-      pre.textContent = data.text || "no log output yet.";
+    let text = data.text || "";
+    if ($("log-errors").checked) {
+      text = text
+        .split("\n")
+        .filter((line) => /\b(ERROR|WARNING|Traceback|Exception)\b/.test(line))
+        .join("\n");
+    }
+    text = text || "no log output yet.";
+    if (pre.textContent !== text) {
+      pre.textContent = text;
       pre.scrollTop = pre.scrollHeight;
     }
   } catch (err) { /* the log is not worth a toast per poll */ }
 }
 
 let teachBusy = false;
-async function renderTeach() {
+let teachKey = "";
+async function renderTeach(force) {
   if (teachBusy) return;
   teachBusy = true;
   try {
     const data = await api("/api/shots");
+    const signature = (data.shots || []).map((shot) => `${shot.session}|${shot.cls}`).join(",");
     const list = $("teach-list");
+    if (!force && signature === teachKey) return;
+    if (list.contains(document.activeElement)) return; // never wipe a label being typed
+    teachKey = signature;
     list.textContent = "";
     if (!data.shots.length) {
       const empty = document.createElement("p");
@@ -922,6 +1127,8 @@ function teachRow(shot) {
       });
       toast(`learned ${result.rule.match.text[0]} (${result.rule.scope})`);
       row.remove();
+      rulesKey = "";
+      await renderRules();
     } catch (err) {
       toast(err.message);
     }
@@ -941,18 +1148,25 @@ $("f-end").addEventListener("change", schedulePreview);
 
 $("add-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const when = `${$("f-date").value} ${$("f-time").value}`;
-  const body = JSON.stringify({
-    when,
-    url: $("f-url").value.trim(),
-    note: $("f-note").value.trim(),
-    rrule: buildRule(),
-    tz: $("f-tz").value.trim() || null,
-    output_dir: $("f-folder").value.trim() || null,
-    email: $("f-email").value.trim() || null,
-    mic: $("f-mic").checked,
-  });
+  const save = $("btn-save");
+  save.disabled = true;
+  save.textContent = "Saving…";
   try {
+    if (!(await validateForm())) {
+      toast("fix the highlighted fields first", true);
+      return;
+    }
+    const when = `${$("f-date").value} ${$("f-time").value}`;
+    const body = JSON.stringify({
+      when,
+      url: $("f-url").value.trim(),
+      note: $("f-note").value.trim(),
+      rrule: buildRule(),
+      tz: $("f-tz").value.trim() || null,
+      output_dir: $("f-folder").value.trim() || null,
+      email: $("f-email").value.trim() || null,
+      mic: $("f-mic").checked,
+    });
     if (editingId) {
       await api(`/api/entries/${encodeURIComponent(editingId)}`, {
         method: "POST",
@@ -974,9 +1188,15 @@ $("add-form").addEventListener("submit", async (event) => {
     $("f-email").value = "";
     $("f-mic").checked = false;
     $("f-folder").value = "";
+    formDirty = false;
+    updatePastWarning();
+    toast("event added");
     await refresh();
   } catch (err) {
-    toast(err.message);
+    toast(err.message, true);
+  } finally {
+    save.disabled = false;
+    save.textContent = editingId ? "Save changes" : "Add event";
   }
 });
 
@@ -1025,20 +1245,385 @@ $("out-form").addEventListener("submit", async (event) => {
 
 $("btn-start").addEventListener("click", async () => {
   try { await api("/api/runner/start", { method: "POST", body: "{}" }); await refresh(); }
-  catch (err) { toast(err.message); }
+  catch (err) { toast(err.message, true); }
 });
 
 $("btn-stop").addEventListener("click", async () => {
   try { await api("/api/runner/stop", { method: "POST", body: "{}" }); await refresh(); }
-  catch (err) { toast(err.message); }
+  catch (err) { toast(err.message, true); }
 });
 
-$("cal-prev").addEventListener("click", () => { view.setMonth(view.getMonth() - 1); renderCalendar(); });
-$("cal-next").addEventListener("click", () => { view.setMonth(view.getMonth() + 1); renderCalendar(); });
-$("cal-today").addEventListener("click", () => { view = new Date(); view.setDate(1); renderCalendar(); });
+$("cal-prev").addEventListener("click", () => { view.setMonth(view.getMonth() - 1); renderCalendar(true); });
+$("cal-next").addEventListener("click", () => { view.setMonth(view.getMonth() + 1); renderCalendar(true); });
+$("cal-today").addEventListener("click", () => { view = new Date(); view.setDate(1); renderCalendar(true); });
 $("show-all").addEventListener("change", renderEntries);
 
+let formDirty = false;
+let lastRuns = [];
+let rulesKey = "";
+let runsKey = "";
+let logPaused = false;
+const ERROR_FOR = { url: "err-url", tz: "err-tz", folder: "err-folder", email: "err-email" };
+
+function duplicateEntry(entry) {
+  startEdit(entry);
+  editingId = null;
+  $("btn-save").textContent = "Add event";
+  $("btn-cancel").hidden = false;
+  toast(`duplicating ${entry.start} — pick a date, then Add event`);
+  $("f-date").focus();
+}
+
+async function recordNow(entry) {
+  if (!confirm(`Record "${entry.note || entry.start}" now?`)) return;
+  try {
+    const result = await api(`/api/entries/${encodeURIComponent(entry.id)}/record-now`, {
+      method: "POST",
+      body: "{}",
+    });
+    toast(result.pid ? `due now — runner pid ${result.pid} will record it` : "due now; the runner will pick it up");
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+}
+
+function runArtefactUrl(path) {
+  return `/api/artefact?path=${encodeURIComponent(path)}&t=${encodeURIComponent(TOKEN)}`;
+}
+
+function fmtDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours) return `${hours}h ${pad(mins)}m`;
+  if (mins) return `${mins}m ${pad(secs)}s`;
+  return `${secs}s`;
+}
+
+function fmtSize(bytes) {
+  if (bytes === null || bytes === undefined) return "";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = Number(bytes);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+  return `${value.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+}
+
+function runRow(run) {
+  const row = document.createElement("tr");
+  const when = document.createElement("td");
+  when.textContent = String(run.ts || "").replace("T", " ");
+  const status = document.createElement("td");
+  status.appendChild(statusPill(run.status || "?"));
+  const length = document.createElement("td");
+  length.textContent = fmtDuration(run.seconds);
+  const size = document.createElement("td");
+  size.textContent = fmtSize(run.size);
+  const file = document.createElement("td");
+  file.className = "file";
+  file.textContent = run.path ? String(run.path).split(/[\\/]/).pop() : "";
+  file.title = run.path || "";
+  const actions = document.createElement("td");
+  actions.className = "row-actions";
+  if (run.report) {
+    const link = document.createElement("a");
+    link.href = runArtefactUrl(run.report);
+    link.target = "_blank";
+    link.rel = "noreferrer";
+    link.textContent = "Report";
+    actions.appendChild(link);
+  }
+  if (run.chat) {
+    const link = document.createElement("a");
+    link.href = runArtefactUrl(run.chat);
+    link.target = "_blank";
+    link.rel = "noreferrer";
+    link.textContent = "Chat";
+    actions.appendChild(link);
+  }
+  if (run.path) {
+    const verify = document.createElement("button");
+    verify.textContent = "Verify";
+    verify.addEventListener("click", async () => {
+      verify.disabled = true;
+      try {
+        const verdict = await api("/api/verify", {
+          method: "POST",
+          body: JSON.stringify({ path: run.path }),
+        });
+        verify.textContent = verdict.ok ? `PASS ${fmtDuration(verdict.duration)}` : "FAIL";
+        verify.className = verdict.ok ? "ok" : "bad";
+        verify.title = (verdict.problems || []).join("; ")
+          || `${verdict.video_streams} video, ${verdict.audio_streams} audio`;
+      } catch (err) {
+        verify.textContent = "verify failed";
+        verify.title = err.message;
+      } finally {
+        verify.disabled = false;
+      }
+    });
+    const reveal = document.createElement("button");
+    reveal.textContent = "Show";
+    reveal.setAttribute("aria-label", `Show ${file.textContent} in Explorer`);
+    reveal.addEventListener("click", async () => {
+      try { await api("/api/reveal", { method: "POST", body: JSON.stringify({ path: run.path }) }); }
+      catch (err) { toast(err.message, true); }
+    });
+    actions.append(verify, reveal);
+  }
+  row.append(when, status, length, size, file, actions);
+  return row;
+}
+
+async function renderRuns() {
+  try {
+    const data = await api("/api/runs?limit=20");
+    lastRuns = data.runs || [];
+    $("runs-path").textContent = data.file || "";
+    const signature = JSON.stringify(
+      lastRuns.map((run) => [run.ts, run.status, run.path, run.report, run.chat, run.size])
+    );
+    if (signature === runsKey) return;
+    runsKey = signature;
+    const rows = $("run-rows");
+    rows.textContent = "";
+    $("runs-empty").hidden = lastRuns.length > 0;
+    for (const run of lastRuns) rows.appendChild(runRow(run));
+  } catch (err) { /* optional card */ }
+}
+
+function showDetails(entry) {
+  const dialog = $("detail-dialog");
+  $("detail-title").textContent = entry.note || entry.start;
+  const body = $("detail-body");
+  body.textContent = "";
+  const info = document.createElement("p");
+  info.className = "hint";
+  info.textContent = `${entry.start}${entry.tz ? ` (${entry.tz})` : ""} · ${entry.status}`;
+  body.appendChild(info);
+  const runs = lastRuns.filter((run) => run.entry === entry.id);
+  if (!runs.length) {
+    const empty = document.createElement("p");
+    empty.className = "hint";
+    empty.textContent = "No runs for this entry yet.";
+    body.appendChild(empty);
+  } else {
+    const table = document.createElement("table");
+    const head = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const label of ["When", "Status", "Length", "Size", "File", ""]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headRow.appendChild(th);
+    }
+    head.appendChild(headRow);
+    const tbody = document.createElement("tbody");
+    for (const run of runs) tbody.appendChild(runRow(run));
+    table.append(head, tbody);
+    body.appendChild(table);
+  }
+  dialog.showModal();
+}
+
+async function renderRules() {
+  try {
+    const data = await api("/api/rules");
+    const signature = JSON.stringify(data.rules);
+    if (signature === rulesKey) return;
+    rulesKey = signature;
+    const list = $("rules-list");
+    list.textContent = "";
+    if (!data.rules.length) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "No rules in rules.json (the defaults in code still apply).";
+      list.appendChild(empty);
+      return;
+    }
+    for (const rule of data.rules) {
+      const row = document.createElement("div");
+      row.className = "teach-row";
+      const meta = document.createElement("div");
+      meta.className = "teach-meta";
+      const name = document.createElement("code");
+      name.textContent = rule.name;
+      const labels = document.createElement("span");
+      labels.className = "hint";
+      labels.textContent = `${rule.scope} · ${((rule.match || {}).text || []).join(", ")}`;
+      meta.append(name, labels);
+      const disable = document.createElement("button");
+      disable.textContent = "Disable";
+      disable.setAttribute("aria-label", `Disable rule ${rule.name}`);
+      disable.addEventListener("click", async () => {
+        if (!confirm(`Disable rule ${rule.name}? rules.json is rewritten (a .bak copy is kept).`)) return;
+        try {
+          await api("/api/rules/disable", {
+            method: "POST",
+            body: JSON.stringify({ name: rule.name }),
+          });
+          rulesKey = "";
+          toast(`disabled ${rule.name}`);
+          await renderRules();
+        } catch (err) { toast(err.message, true); }
+      });
+      row.append(meta, disable);
+      list.appendChild(row);
+    }
+  } catch (err) { /* optional card */ }
+}
+
+function nextHalfHour() {
+  const now = new Date();
+  now.setMinutes(now.getMinutes() < 30 ? 30 : 60, 0, 0);
+  return `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+function updatePastWarning() {
+  const node = $("f-past");
+  const p = parseStart(`${$("f-date").value} ${$("f-time").value}`);
+  if (!p) { node.hidden = true; return; }
+  const past = new Date(p.y, p.mo - 1, p.d, p.h, p.mi) < new Date();
+  node.hidden = !past;
+  node.textContent = past
+    ? "That start is in the past — the runner records it only within --max-late (10 min by default)."
+    : "";
+}
+
+async function validateForm() {
+  for (const id of Object.values(ERROR_FOR)) $(id).textContent = "";
+  try {
+    const data = await api("/api/validate", {
+      method: "POST",
+      body: JSON.stringify({
+        url: $("f-url").value.trim(),
+        when: `${$("f-date").value} ${$("f-time").value}`,
+        tz: $("f-tz").value.trim(),
+        output_dir: $("f-folder").value.trim(),
+        email: $("f-email").value.trim(),
+      }),
+    });
+    for (const [field, message] of Object.entries(data.errors || {})) {
+      const node = $(ERROR_FOR[field]);
+      if (node) node.textContent = message;
+    }
+    return data.ok;
+  } catch (err) {
+    toast(err.message, true);
+    return false;
+  }
+}
+
+async function refreshPeek() {
+  $("peek-scene").textContent = "taking a screenshot…";
+  try {
+    const data = await api("/api/peek", { method: "POST", body: "{}" });
+    if (data.image) $("peek-img").src = data.image;
+    $("peek-scene").textContent = data.scene ? `program scene: ${data.scene}` : "OBS returned no picture";
+  } catch (err) {
+    $("peek-scene").textContent = err.message;
+  }
+}
+
+$("banner-close").addEventListener("click", clearError);
+
+$("btn-invite").addEventListener("click", async () => {
+  const text = $("f-invite").value.trim();
+  if (!text) { toast("paste an invitation or a meeting ID first"); return; }
+  try {
+    const found = await api("/api/parse-invite", { method: "POST", body: JSON.stringify({ text }) });
+    if (!found.url) { toast("no Zoom meeting in that text", true); return; }
+    $("f-url").value = found.url;
+    $("f-invite-info").textContent =
+      `meeting ${found.meeting_id}${found.passcode ? " · passcode in the link" : ""}`;
+    toast("invite read — check the date, then Add event");
+    $("f-time").focus();
+  } catch (err) { toast(err.message, true); }
+});
+
+$("btn-import").addEventListener("click", async () => {
+  try {
+    const result = await api("/api/import-now", { method: "POST", body: "{}" });
+    toast(`calendar import: ${result.added} added`);
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+});
+
+$("btn-webhook").addEventListener("click", async () => {
+  try {
+    const result = await api("/api/test-webhook", { method: "POST", body: "{}" });
+    toast(result.sent ? "webhook delivered" : "webhook did not accept the test", !result.sent);
+  } catch (err) { toast(err.message, true); }
+});
+
+$("btn-peek").addEventListener("click", () => {
+  if (!$("peek-dialog").open) $("peek-dialog").showModal();
+  refreshPeek();
+});
+$("peek-refresh").addEventListener("click", refreshPeek);
+for (const button of document.querySelectorAll("dialog [data-close]")) {
+  button.addEventListener("click", () => button.closest("dialog").close());
+}
+
+$("log-pause").addEventListener("click", () => {
+  logPaused = !logPaused;
+  $("log-pause").textContent = logPaused ? "Resume" : "Pause";
+  if (!logPaused) renderLog();
+});
+$("log-latest").addEventListener("click", () => {
+  logPaused = false;
+  $("log-pause").textContent = "Pause";
+  const pre = $("log-pre");
+  pre.scrollTop = pre.scrollHeight;
+  renderLog();
+});
+$("log-download").addEventListener("click", () => {
+  const blob = new Blob([$("log-pre").textContent || ""], { type: "text/plain" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = `runner-${ymd(new Date())}.log`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+});
+$("log-errors").addEventListener("change", renderLog);
+
+for (const id of ["f-url", "f-tz", "f-folder", "f-email"]) {
+  $(id).addEventListener("blur", () => { validateForm(); });
+}
+$("add-form").addEventListener("input", () => { formDirty = true; });
+window.addEventListener("beforeunload", (event) => {
+  if (formDirty) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+});
+document.addEventListener("keydown", (event) => {
+  const tag = (event.target.tagName || "").toLowerCase();
+  const typing =
+    tag === "input" || tag === "textarea" || tag === "select" || event.target.isContentEditable;
+  if (event.key === "Escape" && editingId) {
+    event.preventDefault();
+    exitEdit();
+    return;
+  }
+  if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.key.toLowerCase() === "n") {
+    event.preventDefault();
+    scrollTo($("add-form"));
+    $("f-url").focus();
+  } else if (event.key.toLowerCase() === "g") {
+    view = new Date();
+    view.setDate(1);
+    renderCalendar(true);
+  } else if (event.key === "/") {
+    event.preventDefault();
+    $("log-errors").focus();
+  }
+});
+
 if (!$("f-date").value) $("f-date").value = ymd(new Date());
+if (!$("f-time").value) $("f-time").value = nextHalfHour();
+for (const id of ["f-date", "f-time"]) $(id).addEventListener("change", updatePastWarning);
+updatePastWarning();
 updateRepeatUI();
 refresh();
 setInterval(refresh, 5000);

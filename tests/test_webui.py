@@ -2,11 +2,13 @@ import json
 import tempfile
 import threading
 import unittest
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import patch
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import webui
 
@@ -391,6 +393,268 @@ class WebUiTests(unittest.TestCase):
 
         code, _body = self.request_error("/api/occurrences?month=November")
         self.assertEqual(code, 400)
+
+    def write_run(self, record: dict) -> Path:
+        logs = self.dir / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        target = logs / "runs.jsonl"
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+        return target
+
+    def test_status_shows_the_local_clock_for_a_foreign_zone(self) -> None:
+        status, _body = self.request(
+            "/api/entries",
+            method="POST",
+            payload={
+                "when": "2026-11-18 10:00",
+                "url": "https://zoom.us/j/1",
+                "tz": "Europe/London",
+            },
+        )
+        self.assertEqual(status, 201)
+        _status, body = self.request("/api/status")
+        payload = json.loads(body)
+        expected = (
+            datetime(2026, 11, 18, 10, 0, tzinfo=ZoneInfo("Europe/London"))
+            .astimezone()
+            .replace(tzinfo=None)
+            .strftime("%Y-%m-%d %H:%M")
+        )
+        self.assertEqual(payload["entries"][0]["start_local"], expected)
+        self.assertEqual(payload["next"]["next_local"], expected)
+
+    def test_the_same_meeting_at_the_same_time_cannot_be_added_twice(self) -> None:
+        status, _body = self.request(
+            "/api/entries",
+            method="POST",
+            payload={"when": "2026-11-18 10:00", "url": "https://us06web.zoom.us/j/85091120436"},
+        )
+        self.assertEqual(status, 201)
+        code, body = self.request_error(
+            "/api/entries",
+            method="POST",
+            payload={"when": "2026-11-18 10:00", "url": "Meeting ID: 850 9112 0436"},
+        )
+        self.assertEqual(code, 409)
+        self.assertIn("already scheduled", body)
+        status, _body = self.request(
+            "/api/entries",
+            method="POST",
+            payload={"when": "2026-11-19 10:00", "url": "https://zoom.us/j/85091120436"},
+        )
+        self.assertEqual(status, 201, "a different time is a different event")
+
+    def test_recent_runs_list_the_recording_size_and_files(self) -> None:
+        take = self.dir / "rec" / "take.mp4"
+        take.parent.mkdir(parents=True, exist_ok=True)
+        take.write_bytes(b"0123456789")
+        report = self.dir / "rec" / "report.html"
+        report.write_text("<html>report</html>", encoding="utf-8")
+        self.write_run(
+            {
+                "status": "done",
+                "seconds": 5,
+                "path": str(take),
+                "report": str(report),
+                "ts": "2026-11-30T12:00:00",
+            }
+        )
+        status, body = self.request("/api/runs?limit=5")
+        runs = json.loads(body)["runs"]
+        self.assertEqual(status, 200)
+        self.assertEqual(runs[0]["size"], 10)
+        self.assertEqual(runs[0]["report"], str(report))
+
+    def test_a_report_is_served_only_when_a_run_names_it(self) -> None:
+        report = self.dir / "rec" / "report.html"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("<p>hello</p>", encoding="utf-8")
+        self.write_run({"status": "done", "path": "", "report": str(report)})
+        url = "/api/artefact?path=" + quote(str(report)) + "&t=" + self.server.state.token
+        with urlopen(self.base + url, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn(b"hello", response.read())
+        other = self.dir / "rec" / "secret.html"
+        other.write_text("no", encoding="utf-8")
+        code, _body = self.request_error(
+            "/api/artefact?path=" + quote(str(other)) + "&t=" + self.server.state.token
+        )
+        self.assertEqual(code, 404)
+        code, _body = self.request_error("/api/artefact?path=" + quote(str(report)))
+        self.assertEqual(code, 401)
+
+    def test_verify_reads_a_recording_from_the_run_history(self) -> None:
+        take = self.dir / "rec" / "take.mp4"
+        take.parent.mkdir(parents=True, exist_ok=True)
+        take.write_bytes(b"x")
+        self.write_run({"status": "done", "path": str(take)})
+        probe = json.dumps(
+            {
+                "streams": [
+                    {"codec_type": "video", "width": 1280, "height": 720},
+                    {"codec_type": "audio"},
+                ],
+                "format": {"duration": "12.5"},
+            }
+        )
+        with patch.object(webui.postprocess, "probe_payload", return_value=probe):
+            status, body = self.request("/api/verify", method="POST", payload={"path": str(take)})
+        verdict = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertTrue(verdict["ok"])
+        self.assertEqual(verdict["duration"], 12.5)
+        code, _body = self.request_error(
+            "/api/verify", method="POST", payload={"path": str(self.dir / "nope.mp4")}
+        )
+        self.assertEqual(code, 400)
+
+    def test_reveal_only_accepts_history_files(self) -> None:
+        take = self.dir / "rec" / "take.mp4"
+        take.parent.mkdir(parents=True, exist_ok=True)
+        take.write_bytes(b"x")
+        self.write_run({"status": "done", "path": str(take)})
+        with patch.object(webui.subprocess, "Popen") as popen:
+            status, body = self.request("/api/reveal", method="POST", payload={"path": str(take)})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["revealed"], str(take))
+        popen.assert_called_once()
+        code, _body = self.request_error(
+            "/api/reveal", method="POST", payload={"path": str(self.dir / "other.mp4")}
+        )
+        self.assertEqual(code, 400)
+
+    def test_parse_invite_extracts_the_meeting_and_passcode(self) -> None:
+        status, body = self.request(
+            "/api/parse-invite",
+            method="POST",
+            payload={"text": "https://us06web.zoom.us/j/85091120436?pwd=abc Passcode: xyz"},
+        )
+        found = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(found["meeting_id"], "85091120436")
+        self.assertIn("85091120436", found["url"])
+
+    def test_validate_names_each_bad_field(self) -> None:
+        status, body = self.request(
+            "/api/validate",
+            method="POST",
+            payload={
+                "url": "https://example.com/not-a-meeting",
+                "when": "2026-11-18 10:00",
+                "tz": "Mars/Olympus",
+                "email": "nope",
+            },
+        )
+        errors = json.loads(body)["errors"]
+        self.assertEqual(status, 200)
+        self.assertEqual(set(errors), {"url", "tz", "email"})
+
+    def test_rules_can_be_listed_and_disabled(self) -> None:
+        rules = self.dir / "rules.json"
+        rules.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "deny": [],
+                    "rules": [
+                        {
+                            "name": "taught-a",
+                            "scope": "dialog",
+                            "match": {"text": ["A"]},
+                            "action": {"kind": "clickText"},
+                        },
+                        {
+                            "name": "taught-b",
+                            "scope": "dialog",
+                            "match": {"text": ["B"]},
+                            "action": {"kind": "clickText"},
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch.object(webui, "RULES_FILE", rules):
+            status, body = self.request("/api/rules")
+            self.assertEqual(
+                [rule["name"] for rule in json.loads(body)["rules"]], ["taught-a", "taught-b"]
+            )
+            status, body = self.request(
+                "/api/rules/disable", method="POST", payload={"name": "taught-a"}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual([rule["name"] for rule in json.loads(body)["rules"]], ["taught-b"])
+            code, _body = self.request_error(
+                "/api/rules/disable", method="POST", payload={"name": "taught-a"}
+            )
+        self.assertEqual(code, 400)
+        self.assertTrue((self.dir / "rules.json.bak").exists())
+
+    def test_import_now_uses_the_configured_feed(self) -> None:
+        self.request(
+            "/api/settings",
+            method="POST",
+            payload={"calendar_url": "https://calendar.example.com/basic.ics"},
+        )
+        with patch.object(webui, "sync_calendar", return_value=2):
+            status, body = self.request("/api/import-now", method="POST", payload={})
+        result = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["added"], 2)
+        _status, state = self.request("/api/status")
+        self.assertEqual(json.loads(state)["last_calendar_import"]["added"], 2)
+
+    def test_the_webhook_test_needs_a_url_and_reports_delivery(self) -> None:
+        code, _body = self.request_error("/api/test-webhook", method="POST", payload={})
+        self.assertEqual(code, 400)
+        self.request(
+            "/api/settings",
+            method="POST",
+            payload={"notify_url": "https://hooks.example.com/x"},
+        )
+        with patch.object(webui.notify, "send", return_value=True) as send:
+            status, body = self.request("/api/test-webhook", method="POST", payload={})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["sent"])
+        send.assert_called_once()
+
+    def test_record_now_rearms_a_once_entry_and_refuses_a_repeat(self) -> None:
+        _status, body = self.request(
+            "/api/entries",
+            method="POST",
+            payload={"when": "2026-12-01 10:00", "url": "https://zoom.us/j/1", "note": "now"},
+        )
+        entry_id = json.loads(body)["entry"]["id"]
+        with patch.object(webui, "start_runner", return_value=4242):
+            status, body = self.request(
+                f"/api/entries/{entry_id}/record-now", method="POST", payload={}
+            )
+        result = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["pid"], 4242)
+        self.assertEqual(result["entry"]["status"], "pending")
+        self.assertNotEqual(result["entry"]["start"], "2026-12-01 10:00")
+        _status, body = self.request(
+            "/api/entries",
+            method="POST",
+            payload={
+                "when": "2026-12-02 10:00",
+                "url": "https://zoom.us/j/2",
+                "rrule": "FREQ=WEEKLY",
+            },
+        )
+        repeat_id = json.loads(body)["entry"]["id"]
+        code, _body = self.request_error(
+            f"/api/entries/{repeat_id}/record-now", method="POST", payload={}
+        )
+        self.assertEqual(code, 400)
+
+    def test_peek_reports_an_unreachable_obs(self) -> None:
+        with patch.object(webui, "ObsController", side_effect=webui.ObsError("no obs")):
+            code, body = self.request_error("/api/peek", method="POST", payload={})
+        self.assertEqual(code, 503)
+        self.assertIn("no obs", body)
 
 if __name__ == "__main__":
     unittest.main()

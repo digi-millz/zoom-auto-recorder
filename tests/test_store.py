@@ -411,6 +411,15 @@ class InviteNormalisationTests(unittest.TestCase):
         entry = self.store.add(url="https://example.com/webinar", start_at="2026-12-01 10:00")
         self.assertEqual(entry.url, "https://example.com/webinar")
 
+    def test_duplicate_finds_the_same_meeting_and_start(self) -> None:
+        first = self.store.add(
+            url="https://us06web.zoom.us/j/81234567890", start_at="2026-12-01 10:00"
+        )
+        found = self.store.duplicate("Meeting ID: 812 3456 7890", "2026-12-01 10:00")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.id, first.id)
+        self.assertIsNone(self.store.duplicate("Meeting ID: 812 3456 7890", "2026-12-02 10:00"))
+
 
 if __name__ == "__main__":
     unittest.main()

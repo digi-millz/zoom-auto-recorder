@@ -176,16 +176,20 @@ python main.py gui --port 8800 --no-open
 ```
 
 The page has a month calendar, an add form, the entry table with status and recorded file, Start/Stop runner
-controls, and a live runner-log pane. Days are badged with the **time** of each event on that day, and a repeating
-event is badged on **every day it will run** (the occurrences come from `recurrence.py` via `/api/occurrences`, so
-the grid and the runner cannot disagree). Clicking a day with one event opens it for editing; a day with several
-scrolls to the entry table.
+controls, a **Recent runs** card (reports, chat transcripts, inline verify), and a live runner-log pane. Days are
+badged with the **time** of each event on that day, and a repeating event is badged on **every day it will run**
+(the occurrences come from `recurrence.py` via `/api/occurrences`, so the grid and the runner cannot disagree).
+Clicking a day with one event opens it for editing; a day with several scrolls to the entry table.
 
 Add form:
 
-- **Date / Time** — clicking a calendar day fills the date. Clicking a day that already has one event opens that
-  event instead, so a repeat date edits the whole series.
+- **Date / Time** — clicking a calendar day fills the date; a fresh page defaults to the next half-hour, and a
+  start in the past is flagged (the runner only takes it within `--max-late`). Clicking a day that already has one
+  event opens that event instead, so a repeat date edits the whole series.
 - **Zoom link** — the whole invite can be pasted; the meeting ID and passcode are extracted.
+- **Paste an invitation** — one field takes a join link or a whole invite (`Meeting ID: … Passcode: …`);
+  **Read invite** fills the link with the passcode and shows the meeting it understood. URL, timezone, folder,
+  email and date are validated per field before **Add event** (and on blur), and the button cannot double-submit.
 - **Repeats** — once / daily / weekly / every 2 weeks / monthly, with weekday checkboxes and an end
   (never / on a date / after N times). This builds a real RRULE, and the line under the form previews the
   next five occurrences, computed by the same code the runner uses.
@@ -207,6 +211,21 @@ Add form:
   the scene gets a `wasapi_input_capture` source, enabled for that entry and disabled again for the next one
   (`--mic` / `--no-mic` on `add` and `edit`). The global `Mic/Aux` device stays muted, so a voice is never in
   the mix twice.
+
+- **Recent runs** card — the newest 20 lines of `logs/runs.jsonl` with status, length, size and file. **Report**
+  and **Chat** open the self-contained artefacts from `logs/reports/` and `<folder>\*_chat.txt`; **Verify** runs
+  ffprobe and shows PASS/FAIL inline; **Show** opens Explorer with the file selected. Every action is restricted to
+  files the run log itself names.
+- **Rules in `rules.json`** — the file's rules with their scope and labels, and **Disable** removes one (a `.bak`
+  copy is written first). A rule learned in the Teach card appears here immediately.
+- **Import feed now / Test webhook** — run the same calendar import as the runner and report how many meetings were
+  added (the last import time is shown under Settings), and deliver one test notification to the configured webhook.
+- **Peek** — one screenshot of OBS's program scene, for "is the capture black?" without opening OBS. It uses the
+  OBS password from `OBS_PASSWORD` or `gui --obs-password`.
+- **Runner log** — follow, an **errors only** filter, pause/resume, **Latest**, and **Download**.
+- **Entry details** — per-entry run history with the same report/verify/show actions.
+- Keyboard: `n` focuses a new event, `g` jumps to today, `/` focuses the log filter, `Esc` cancels an edit; leaving
+  with unsaved add-form changes prompts first. Below 700 px the schedule table becomes cards.
 
 Security and tokens: it binds to `127.0.0.1` only, embeds a per-launch token and rejects requests without it, a
 non-local `Origin`/`Host`, or a non-JSON POST — a desktop control panel, not a network service. Only one instance

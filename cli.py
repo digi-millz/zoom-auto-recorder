@@ -1492,14 +1492,7 @@ def add_meeting(
         canonical = target.strftime(START_FORMAT)
         # Two shapes of the same invite (link vs. "Meeting ID: … Passcode: …") name one meeting; compare the
         # parsed identity, not the string.
-        duplicate = next(
-            (
-                item
-                for item in store.pending()
-                if invite.same_meeting(item.url, url) and item.start == canonical
-            ),
-            None,
-        )
+        duplicate = store.duplicate(url, canonical)
         if duplicate is not None:
             console.print(
                 f"[yellow]warning:[/] already scheduled as {duplicate.id}"
@@ -1716,7 +1709,9 @@ def _record_entry(
         return EntryOutcome(failed=True)
 
     log.info("recording entry %s (%s) into %s", entry.id, entry.start, output)
-    schedule.mark(entry.id, STATUS_RUNNING)
+    schedule.mark(
+        entry.id, STATUS_RUNNING, started=datetime.now().isoformat(timespec="seconds")
+    )
     started_mono = time.monotonic()
     result = _record_session_awake(
         url=entry.url,
@@ -2746,6 +2741,13 @@ def _sync_calendar(schedule: ScheduleStore, url: str, output_dir: Path | None) -
         return 0
     if added:
         log.info("calendar sync: added %d meeting(s) from the feed", added)
+    try:
+        schedule.set_setting(
+            "last_calendar_import",
+            f"{datetime.now().isoformat(timespec='seconds')}|{added}",
+        )
+    except StoreError as exc:
+        log.warning("calendar sync result could not be saved: %s", exc)
     return added
 
 
@@ -3032,6 +3034,7 @@ def probe(
     type=click.Path(dir_okay=False),
 )
 @click.option("--obs-port", default=4455, show_default=True, type=click.IntRange(1, 65535))
+@click.option("--obs-password", default=None, envvar="OBS_PASSWORD")
 @click.option("--port", default=8765, show_default=True, type=click.IntRange(1024, 65535))
 @click.option("--open/--no-open", "open_browser", default=True, show_default=True)
 def gui(
@@ -3039,6 +3042,7 @@ def gui(
     output_dir: str,
     log_file: str,
     obs_port: int,
+    obs_password: str | None,
     port: int,
     open_browser: bool,
 ) -> None:
@@ -3051,6 +3055,7 @@ def gui(
         output_dir=output_dir,
         log_file=log_file,
         obs_port=obs_port,
+        obs_password=_obs_password(obs_password),
         port=port,
         open_browser=open_browser,
     )
