@@ -25,8 +25,23 @@ dependencies = [
     "winrt-Windows.Foundation",
 ]
 
+[project.optional-dependencies]
+# Not needed to run the recorder; needed to check it. CI installs pyflakes explicitly.
+dev = [
+    "pyflakes>=3.2",
+    "coverage>=7.6",
+]
+
 [project.scripts]
 zoom-recorder = "cli:cli"
+
+[tool.coverage.run]
+source = ["."]
+omit = ["tests/*", ".venv/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
 
 [tool.setuptools]
 py-modules = [
@@ -41,7 +56,9 @@ py-modules = [
     "postprocess",
     "recurrence",
     "report",
+    "runner",
     "scene",
+    "session",
     "scheduler",
     "store",
     "teach",

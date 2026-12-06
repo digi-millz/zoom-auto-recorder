@@ -29,6 +29,7 @@ echo.
 
 echo === last runs ===
 "%PY%" main.py runs --limit 3
+"%PY%" main.py runs --json --limit 5 | "%PY%" -c "import sys,json; rows=[json.loads(l) for l in sys.stdin if l.strip()]; bad=[r for r in rows if r.get('status')!='done']; codes=sorted({str(r.get('status')) for r in bad}); print('attention : no runs recorded yet' if not rows else ('attention : ' + ', '.join(codes) + ' in the last ' + str(len(bad)) + ' run(s)') if bad else 'attention : last ' + str(len(rows)) + ' runs all done')"
 echo.
 
 echo === newest files ===

@@ -8,7 +8,9 @@ Windows only — it drives the Win32 window APIs and the Zoom desktop app.
 
 ```
 zoom-auto-recorder/
-├── main.py, cli.py        # entry point; commands, runner, session flow, exit codes
+├── main.py, cli.py        # entry point; Click commands, options and exit codes
+├── session.py             # one recording: preflight, join, OBS control, monitor, stop, file, log
+├── runner.py              # what happens to one due entry: folder, mark, notify, prune, roll forward
 ├── store.py               # schedule.json (entries + settings), roll-forward, lock, stop marker
 ├── scheduler.py           # date parsing, countdown
 ├── recurrence.py          # RRULE + timezone maths (the only place occurrences are computed)
@@ -225,7 +227,8 @@ before registering, so it never leaves two of them. It refuses with a clear mess
 Scheduler is unavailable, and it must run from **your** terminal (per-user tasks; a service or an
 agent shell is denied `schtasks /Create`).
 
-`doctor.bat` answers "is it working?" in one screen: `status` (pid, counts, next event, OBS socket), the OBS version
+`doctor.bat` answers "is it working?" in one screen: `status` (pid, counts, next event, OBS socket, free disk), a
+line flagging any of the last five runs that did not finish `done`, the OBS version
 and record folder, whether Windows OCR is available, both task states, the last three runs with exit codes and
 paths, and the three newest recordings with sizes.
 
@@ -252,7 +255,7 @@ scheduled task: a service cannot drive Zoom's windows (session 0 has no desktop)
 ```powershell
 python main.py install --restart-on-failure --watchdog   # recommended: also covers a dead runner
 python main.py install              # Task Scheduler ONLOGON, starts it immediately
-python main.py status               # runner pid, counts, next event, OBS warning
+python main.py status               # runner pid, counts, next event, OBS, free disk
 python main.py status --json
 python main.py uninstall
 ```

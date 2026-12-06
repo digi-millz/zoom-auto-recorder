@@ -199,17 +199,15 @@ class ScopeTests(unittest.TestCase):
         assert click is not None
         self.assertEqual(click.label, "Join")
 
-    def test_explicit_label_overrides_denylist(self) -> None:
-        # "Leave Meeting" is on the denylist, yet the leave rule names it deliberately.
+    def test_denylist_beats_an_explicit_rule_label(self) -> None:
+        # The denylist is absolute: even a rule that names "Leave meeting" exactly must not fire. This is the
+        # guard that keeps an in-meeting chat message from ever being turned into a click on Leave.
         rules = dialogs.Rules(
             rules=(dialogs.Rule(name="leave", labels=("Leave meeting",), scope="meeting", max_fires=1),),
-            deny=("Leave", "End meeting"),
+            deny=dialogs.DEFAULT_DENY,
         )
         words = [word("Leave", 40, 60, 60, 24, 0), word("meeting", 110, 60, 90, 24, 0)]
-        click = dialogs.pick(words, rules, scope="meeting")
-        self.assertIsNotNone(click)
-        assert click is not None
-        self.assertEqual(click.rule, "leave")
+        self.assertIsNone(dialogs.pick(words, rules, scope="meeting"))
 
     def test_leave_dialog_class_is_never_auto_clicked(self) -> None:
         self.assertEqual(dialogs.scope_for_class("zLeaveWndClass"), "other")

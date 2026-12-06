@@ -47,13 +47,6 @@
       "match": { "text": ["Join meeting", "Join"], "exclude": ["Join with Computer Audio", "Join from browser"] },
       "action": { "kind": "clickText" },
       "max_fires": 2
-    },
-    {
-      "name": "leave-confirm",
-      "scope": "meeting",
-      "match": { "text": ["Leave Meeting"] },
-      "action": { "kind": "clickText" },
-      "max_fires": 1
     }
   ],
   "chat": {

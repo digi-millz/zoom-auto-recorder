@@ -321,12 +321,9 @@ def pick(
                 if score < rule.threshold:
                     continue
                 span_text = " ".join(w.text for w in span)
-                # An explicit rule label outranks the denylist: "leave-confirm" names "Leave Meeting" precisely
-                # because it means it. Fuzzy near-misses still lose to the denylist.
-                explicit = normalize(span_text) in {
-                    normalize(label) for label in rule.labels
-                }
-                if not explicit and _denied_by(span_text, rule, rules.deny, rule.threshold):
+                # The denylist is absolute: a rule that names a denied phrase still loses. Leaving or ending a
+                # meeting is never a dialog to dismiss, so no rule is allowed to target those labels.
+                if _denied_by(span_text, rule, rules.deny, rule.threshold):
                     continue
                 key = (round(score, 3), -len(line.words), line.box.y)
                 if best is None or key > best[0]:
@@ -411,12 +408,8 @@ DEFAULT_RULES = Rules(
             exclude=("Join with Computer Audio", "Join from browser"),
             max_fires=2,
         ),
-        Rule(
-            name="leave-confirm",
-            labels=("Leave Meeting",),
-            scope="meeting",
-            max_fires=1,
-        ),
+        # No "Leave Meeting"/"End Meeting" rule exists on purpose: those labels are denied absolutely. A meeting
+        # that ends is stopped by the host, not by the watcher clicking a button in the in-meeting window.
     ),
     deny=DEFAULT_DENY,
 )

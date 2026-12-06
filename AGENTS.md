@@ -32,11 +32,15 @@ the road.
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -t .        # full suite, no Zoom/OBS needed
-.venv\Scripts\python.exe main.py status                            # runner pid, next event, OBS reachability
+.venv\Scripts\python.exe main.py status                            # runner pid, next event, OBS, free disk
 .venv\Scripts\python.exe main.py inspect --url <link> --seconds 20 # window/OCR/capture dump + click decisions
 .venv\Scripts\python.exe main.py probe   --url <link>              # join, dismiss dialogs, report (no OBS)
 .venv\Scripts\python.exe -m pyflakes *.py tests/*.py               # static check (pip install pyflakes)
 ```
+
+CI (`.github/workflows/tests.yml`) runs the last two on a Windows Python 3.13 runner for every push and PR, so a
+red suite should be caught before it reaches this machine. `pip install -e ".[dev]"` adds `pyflakes` and `coverage`
+(`coverage run -m unittest discover -s tests -t . && coverage report`).
 
 ## Hard rules
 
@@ -93,7 +97,9 @@ the road.
 
 | File | Role |
 | --- | --- |
-| `cli.py` | Click entry point, runner, session flow, exit codes |
+| `cli.py` | Click entry point: commands, options, exit codes |
+| `session.py` | one recording: preflight, join, monitor, stop, finalize, run log |
+| `runner.py` | one due entry: folder, session call, mark, notify, prune, roll forward |
 | `store.py` | `schedule.json` (entries + settings), recurrence roll-forward, lock, stop marker |
 | `scheduler.py` | date parsing, countdown |
 | `recurrence.py` | RRULE + timezone maths (the only place occurrences are computed) |

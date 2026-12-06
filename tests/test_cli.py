@@ -11,30 +11,34 @@ from unittest.mock import patch
 from click.testing import CliRunner
 
 import cli
+import runner
+import session
 from window_manager import WindowInfo
 
 
 MEETING = WindowInfo(7, 1, "Weekly sync", "ZPContentViewWndClass", True, 1280, 720)
-WAITING = WindowInfo(8, 1, "Zoom Meeting", cli.WAITING_ROOM_CLASS, True, 1280, 720)
+WAITING = WindowInfo(8, 1, "Zoom Meeting", session.WAITING_ROOM_CLASS, True, 1280, 720)
 
 
 class SessionCallSiteTests(unittest.TestCase):
     """A new session option must be wired into both entry points, or it silently does nothing."""
 
     def test_record_and_the_runner_pass_every_session_parameter(self):
-        source = Path(cli.__file__).read_text(encoding="utf-8")
+        # The single-shot recorder lives in cli.py; the resident runner's call lives in runner.py.
+        sources = {"cli": cli, "runner": runner}
         calls = [
-            node
-            for node in ast.walk(ast.parse(source))
+            (label, node)
+            for label, module in sources.items()
+            for node in ast.walk(ast.parse(Path(module.__file__).read_text(encoding="utf-8")))
             if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_record_session_awake"
         ]
         self.assertEqual(len(calls), 2, "expected the single-shot recorder and the runner")
         parameters = {
             name
-            for name in inspect.signature(cli._record_session).parameters
+            for name in inspect.signature(session._record_session).parameters
             if name != "should_stop"  # only the runner polls the stop marker
         }
-        for call in calls:
+        for label, call in calls:
             self.assertFalse(
                 [kw for kw in call.keywords if kw.arg is None],
                 "a **splat hides missing options from this check",
@@ -43,7 +47,7 @@ class SessionCallSiteTests(unittest.TestCase):
             self.assertEqual(
                 parameters - keywords,
                 set(),
-                f"line {call.lineno}: a _record_session parameter is not passed here",
+                f"{label} line {call.lineno}: a _record_session parameter is not passed here",
             )
 
 
@@ -73,18 +77,18 @@ class MonitorLoopTests(unittest.TestCase):
             title_pattern=None,
         )
         options.update(kwargs)
-        with patch.object(cli, "current_meeting_window", side_effect=windows), patch.object(
-            cli, "find_process", return_value=1234
+        with patch.object(session, "current_meeting_window", side_effect=windows), patch.object(
+            session, "find_process", return_value=1234
         ), patch.object(cli.time, "sleep", return_value=None):
-            return cli._monitor(**options)
+            return session._monitor(**options)
 
     def test_it_stops_after_the_window_is_gone_for_the_grace_period(self):
         code = self.monitor([MEETING, MEETING, None, None])
         self.assertEqual(code, cli.EXIT_OK)
 
     def test_a_stop_request_ends_the_loop_before_touching_windows(self):
-        with patch.object(cli, "current_meeting_window") as lookup:
-            code = cli._monitor(
+        with patch.object(session, "current_meeting_window") as lookup:
+            code = session._monitor(
                 None, 0.0, 0.0, should_stop=lambda: True, extra_classes=()
             )
         self.assertEqual(code, cli.EXIT_OK)
@@ -92,21 +96,21 @@ class MonitorLoopTests(unittest.TestCase):
 
     def test_low_disk_stops_the_recording(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(cli, "disk_is_low", return_value=True):
+            with patch.object(session, "disk_is_low", return_value=True):
                 code = self.monitor(
                     [MEETING] * 5,
                     output_path=Path(tmp),
                     min_free_gb=1.0,
                     should_stop=lambda: False,
                 )
-        self.assertEqual(code, cli.EXIT_DISK)
+        self.assertEqual(code, session.EXIT_DISK)
 
     def test_a_black_capture_repoints_once_then_alerts(self):
         repoints = []
         alerts = []
         controller = FakeController()
-        with patch.object(cli, "BLACK_FIRST_CHECK", 0.0), patch.object(
-            cli, "BLACK_RECHECK", 0.0
+        with patch.object(session, "BLACK_FIRST_CHECK", 0.0), patch.object(
+            session, "BLACK_RECHECK", 0.0
         ):
             code = self.monitor(
                 [MEETING] * 8,
@@ -123,8 +127,8 @@ class MonitorLoopTests(unittest.TestCase):
     def test_sustained_black_stops_instead_of_recording_it_forever(self):
         alerts = []
         controller = FakeController()
-        with patch.object(cli, "BLACK_FIRST_CHECK", 0.0), patch.object(
-            cli, "BLACK_RECHECK", 0.0
+        with patch.object(session, "BLACK_FIRST_CHECK", 0.0), patch.object(
+            session, "BLACK_RECHECK", 0.0
         ):
             code = self.monitor(
                 [MEETING] * 20,
@@ -135,11 +139,11 @@ class MonitorLoopTests(unittest.TestCase):
             )
         self.assertEqual(code, cli.EXIT_OK)
         # The iteration that stops the loop returns before polling OBS, so one fewer call than alerts.
-        self.assertEqual(controller.calls, cli.BLACK_STOP_STREAK - 1)
-        self.assertEqual(len(alerts), cli.BLACK_STOP_STREAK)
+        self.assertEqual(controller.calls, session.BLACK_STOP_STREAK - 1)
+        self.assertEqual(len(alerts), session.BLACK_STOP_STREAK)
 
     def test_an_expired_waiting_room_stops_the_recording(self):
-        with patch.object(cli, "waiting_room_expired", return_value=True):
+        with patch.object(session, "waiting_room_expired", return_value=True):
             code = self.monitor(
                 [WAITING] * 6, waiting_room_timeout=60.0, should_stop=lambda: False
             )
@@ -306,7 +310,7 @@ class TaskXmlTests(unittest.TestCase):
 class DiskPreflightTests(unittest.TestCase):
     def test_refuses_to_start_below_the_free_space_threshold(self):
         with tempfile.TemporaryDirectory() as temp:
-            result = cli._record_session(
+            result = session._record_session(
                 url="https://zoom.us/j/1",
                 output_path=Path(temp),
                 config=cli.ObsConfig(),
@@ -319,24 +323,24 @@ class DiskPreflightTests(unittest.TestCase):
                 keep_recording_on_interrupt=False,
                 min_free_gb=1_000_000.0,
             )
-        self.assertEqual(result.exit_code, cli.EXIT_DISK)
+        self.assertEqual(result.exit_code, session.EXIT_DISK)
 
 
 class RecordingNameTests(unittest.TestCase):
     def test_generic_window_title_falls_back_to_the_meeting_id(self) -> None:
         # The waiting room and webinar windows are both titled "Zoom Workplace" / "Zoom Webinar".
         self.assertEqual(
-            cli._recording_title("Zoom Workplace", "https://us06web.zoom.us/j/85330823611"),
+            session._recording_title("Zoom Workplace", "https://us06web.zoom.us/j/85330823611"),
             "zoom-85330823611",
         )
         self.assertEqual(
-            cli._recording_title("Zoom Webinar", "https://zoom.us/j/81234567890?pwd=abc"),
+            session._recording_title("Zoom Webinar", "https://zoom.us/j/81234567890?pwd=abc"),
             "zoom-81234567890",
         )
 
     def test_real_topic_is_kept(self) -> None:
         self.assertEqual(
-            cli._recording_title("Live Chart Watching", "https://us06web.zoom.us/j/85330823611"),
+            session._recording_title("Live Chart Watching", "https://us06web.zoom.us/j/85330823611"),
             "Live Chart Watching",
         )
 
@@ -344,7 +348,7 @@ class RecordingNameTests(unittest.TestCase):
         # 2026-11-16 18:00: the meeting window said "Zoom Workplace", so a real recording was named after its id even
         # though the prejoin window had shown "Day 1 of Wealth Workshop".
         self.assertEqual(
-            cli._recording_title(
+            session._recording_title(
                 "Zoom Workplace", "https://us02web.zoom.us/j/89538600487", "Day 1 of Wealth Workshop"
             ),
             "Day 1 of Wealth Workshop",
@@ -352,7 +356,7 @@ class RecordingNameTests(unittest.TestCase):
 
     def test_a_real_window_title_beats_the_hint(self) -> None:
         self.assertEqual(
-            cli._recording_title(
+            session._recording_title(
                 "ConfMultiTabContentWndClass", "https://us02web.zoom.us/j/89538600487", "Day 1"
             ),
             "ConfMultiTabContentWndClass",
@@ -360,14 +364,14 @@ class RecordingNameTests(unittest.TestCase):
 
     def test_a_generic_hint_still_falls_back_to_the_meeting_id(self) -> None:
         self.assertEqual(
-            cli._recording_title(
+            session._recording_title(
                 "Zoom Workplace", "https://us02web.zoom.us/j/89538600487", "Zoom Workplace"
             ),
             "zoom-89538600487",
         )
 
     def test_unparseable_link_still_names_the_file(self) -> None:
-        self.assertEqual(cli._recording_title("", "https://example.com/whatever"), "meeting")
+        self.assertEqual(session._recording_title("", "https://example.com/whatever"), "meeting")
 
 
 class RollForwardTests(unittest.TestCase):
@@ -376,53 +380,53 @@ class RollForwardTests(unittest.TestCase):
     def test_an_rrule_entry_is_rolled(self) -> None:
         # The UI's repeat builder writes `rrule` and leaves `repeat` empty; checking only `repeat` stopped the daily
         # "Road to Payouts" meeting after its first failure (2026-11-17).
-        entry = cli.Entry(id="a", url="u", start="2026-11-17 09:00", rrule="FREQ=DAILY")
-        self.assertTrue(cli._should_roll(entry, False, False))
+        entry = session.Entry(id="a", url="u", start="2026-11-17 09:00", rrule="FREQ=DAILY")
+        self.assertTrue(runner._should_roll(entry, False, False))
 
     def test_a_legacy_repeat_entry_is_still_rolled(self) -> None:
-        entry = cli.Entry(id="b", url="u", start="2026-11-17 09:00", repeat="weekly")
-        self.assertTrue(cli._should_roll(entry, False, False))
+        entry = session.Entry(id="b", url="u", start="2026-11-17 09:00", repeat="weekly")
+        self.assertTrue(runner._should_roll(entry, False, False))
 
     def test_a_one_off_entry_is_not_rolled(self) -> None:
-        entry = cli.Entry(id="c", url="u", start="2026-11-17 09:00")
-        self.assertFalse(cli._should_roll(entry, False, False))
+        entry = session.Entry(id="c", url="u", start="2026-11-17 09:00")
+        self.assertFalse(runner._should_roll(entry, False, False))
 
     def test_an_interrupted_or_stopping_run_is_not_rolled(self) -> None:
-        entry = cli.Entry(id="d", url="u", start="2026-11-17 09:00", rrule="FREQ=DAILY")
-        self.assertFalse(cli._should_roll(entry, True, False))
-        self.assertFalse(cli._should_roll(entry, False, True))
+        entry = session.Entry(id="d", url="u", start="2026-11-17 09:00", rrule="FREQ=DAILY")
+        self.assertFalse(runner._should_roll(entry, True, False))
+        self.assertFalse(runner._should_roll(entry, False, True))
 
 
 class WaitingRoomTimeoutTests(unittest.TestCase):
     def test_zero_timeout_waits_forever(self) -> None:
-        self.assertFalse(cli.waiting_room_expired(0.0, 99999.0, 0))
+        self.assertFalse(session.waiting_room_expired(0.0, 99999.0, 0))
 
     def test_still_within_the_window(self) -> None:
-        self.assertFalse(cli.waiting_room_expired(100.0, 150.0, 60.0))
+        self.assertFalse(session.waiting_room_expired(100.0, 150.0, 60.0))
 
     def test_expires_at_the_limit(self) -> None:
-        self.assertTrue(cli.waiting_room_expired(100.0, 160.0, 60.0))
+        self.assertTrue(session.waiting_room_expired(100.0, 160.0, 60.0))
 
     def test_not_in_the_waiting_room_is_never_expired(self) -> None:
-        self.assertFalse(cli.waiting_room_expired(None, 99999.0, 60.0))
+        self.assertFalse(session.waiting_room_expired(None, 99999.0, 60.0))
 
 
 class DiskGuardTests(unittest.TestCase):
     def test_unlimited_threshold_is_never_low(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertFalse(cli.disk_is_low(Path(tmp), 0))
+            self.assertFalse(session.disk_is_low(Path(tmp), 0))
 
     def test_impossible_threshold_is_low(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertTrue(cli.disk_is_low(Path(tmp), 1_000_000))
+            self.assertTrue(session.disk_is_low(Path(tmp), 1_000_000))
 
     def test_unreadable_path_is_not_treated_as_low(self) -> None:
         # A transient stat failure must not end a recording.
-        self.assertFalse(cli.disk_is_low(Path("Z:/no-such-volume"), 1))
+        self.assertFalse(session.disk_is_low(Path("Z:/no-such-volume"), 1))
 
     def test_free_gb_reads_a_real_volume(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            available = cli.free_gb(Path(tmp))
+            available = session.free_gb(Path(tmp))
         self.assertIsNotNone(available)
         assert available is not None
         self.assertGreater(available, 0)
@@ -430,11 +434,11 @@ class DiskGuardTests(unittest.TestCase):
 
 class PartTitleTests(unittest.TestCase):
     def test_first_part_has_no_suffix(self) -> None:
-        self.assertEqual(cli._part_title("Weekly sync", 1), "Weekly sync")
+        self.assertEqual(session._part_title("Weekly sync", 1), "Weekly sync")
 
     def test_resumed_parts_are_numbered(self) -> None:
-        self.assertEqual(cli._part_title("Weekly sync", 2), "Weekly sync (part 2)")
-        self.assertEqual(cli._part_title("zoom-85330823611", 3), "zoom-85330823611 (part 3)")
+        self.assertEqual(session._part_title("Weekly sync", 2), "Weekly sync (part 2)")
+        self.assertEqual(session._part_title("zoom-85330823611", 3), "zoom-85330823611 (part 3)")
 
 
 class StopCommandTests(unittest.TestCase):
@@ -464,10 +468,10 @@ class StopCommandTests(unittest.TestCase):
 class SessionGuardTests(unittest.TestCase):
     def test_a_locked_session_is_refused_before_launching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(cli, "desktop_locked", return_value=True), patch.object(
+            with patch.object(session, "desktop_locked", return_value=True), patch.object(
                 cli, "launch_meeting"
             ) as launch:
-                result = cli._record_session(
+                result = session._record_session(
                     url="https://zoom.us/j/123456789",
                     output_path=Path(tmp),
                     config=cli.ObsConfig(),
@@ -479,7 +483,7 @@ class SessionGuardTests(unittest.TestCase):
                     close_grace=0.0,
                     keep_recording_on_interrupt=True,
                 )
-        self.assertEqual(result.exit_code, cli.EXIT_SESSION)
+        self.assertEqual(result.exit_code, session.EXIT_SESSION)
         launch.assert_not_called()
 
 
@@ -495,8 +499,8 @@ class RunLogCommandTests(unittest.TestCase):
     def test_records_print_newest_first_and_as_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             schedule = Path(tmp) / "schedule.json"
-            cli.append_run(schedule, {"ts": "t1", "status": "done", "seconds": 60, "meeting": "A"})
-            cli.append_run(schedule, {"ts": "t2", "status": "failed", "seconds": 5, "meeting": "B"})
+            session.append_run(schedule, {"ts": "t1", "status": "done", "seconds": 60, "meeting": "A"})
+            session.append_run(schedule, {"ts": "t2", "status": "failed", "seconds": 5, "meeting": "B"})
             human = CliRunner().invoke(cli.cli, ["runs", "--schedule", str(schedule)])
             machine = CliRunner().invoke(cli.cli, ["runs", "--schedule", str(schedule), "--json"])
         self.assertLess(human.output.index("t2"), human.output.index("t1"))
@@ -506,12 +510,12 @@ class RunLogCommandTests(unittest.TestCase):
     def test_a_session_outcome_is_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             schedule = Path(tmp) / "schedule.json"
-            cli._log_session(
+            session._log_session(
                 schedule,
                 entry_id="abc",
                 meeting="Weekly sync",
                 scheduled="2026-11-14 10:00",
-                result=cli.SessionResult(cli.EXIT_OK, Path("E:/rec/x.mp4"), False),
+                result=session.SessionResult(cli.EXIT_OK, Path("E:/rec/x.mp4"), False),
                 seconds=90,
             )
             record = cli.read_runs(schedule)[0]
@@ -528,12 +532,12 @@ class RunLogCommandTests(unittest.TestCase):
             shots = Path(tmp) / "shots"
             shots.mkdir()
             (shots / "dialog.png").write_bytes(b"fake png")
-            cli._log_session(
+            session._log_session(
                 schedule,
                 entry_id="abc",
                 meeting="Weekly sync",
                 scheduled="2026-11-14 10:00",
-                result=cli.SessionResult(cli.EXIT_OK, Path("E:/rec/x.mp4"), False, shots),
+                result=session.SessionResult(cli.EXIT_OK, Path("E:/rec/x.mp4"), False, shots),
                 seconds=90,
             )
             record = cli.read_runs(schedule)[0]
@@ -548,12 +552,12 @@ class RunLogCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             schedule = Path(tmp) / "schedule.json"
             missing = Path(tmp) / "_shots" / "20261115-135619"
-            cli._log_session(
+            session._log_session(
                 schedule,
                 entry_id="abc",
                 meeting="Weekly sync",
                 scheduled="2026-11-14 10:00",
-                result=cli.SessionResult(cli.EXIT_OK, Path("E:/rec/x.mp4"), False, missing),
+                result=session.SessionResult(cli.EXIT_OK, Path("E:/rec/x.mp4"), False, missing),
                 seconds=12,
             )
             record = cli.read_runs(schedule)[0]
@@ -566,8 +570,35 @@ class ObsPasswordTests(unittest.TestCase):
     """A secret set as an environment value arrives with a trailing CR on Windows; OBS rejects it silently."""
 
     def test_environment_password_loses_its_line_ending(self) -> None:
-        self.assertEqual(cli._obs_password("Fd13WlkZ2f4y7wlc\r\n"), "Fd13WlkZ2f4y7wlc")
-        self.assertEqual(cli._obs_password("Fd13WlkZ2f4y7wlc\n"), "Fd13WlkZ2f4y7wlc")
+        self.assertEqual(session._obs_password("Fd13WlkZ2f4y7wlc\r\n"), "Fd13WlkZ2f4y7wlc")
+        self.assertEqual(session._obs_password("Fd13WlkZ2f4y7wlc\n"), "Fd13WlkZ2f4y7wlc")
+
+
+class StatusDiskTests(unittest.TestCase):
+    def test_status_json_reports_free_space_for_the_output_dir(self) -> None:
+        # An unattended machine filling up is otherwise only discovered when a run exits 8.
+        with tempfile.TemporaryDirectory() as tmp:
+            schedule = Path(tmp) / "schedule.json"
+            with patch.object(cli, "is_websocket_reachable", return_value=False):
+                result = CliRunner().invoke(
+                    cli.cli, ["status", "--schedule", str(schedule), "--json"]
+                )
+            self.assertEqual(result.exit_code, 0, result.output)
+            payload = json.loads(result.output)
+        self.assertEqual(payload["output_dir"], str(Path(cli.DEFAULT_OUTPUT).expanduser()))
+        self.assertIsNotNone(payload["free_gb"])
+        self.assertGreater(payload["free_gb"], 0)
+
+    def test_status_warns_below_the_comfort_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            schedule = Path(tmp) / "schedule.json"
+            with patch.object(cli, "is_websocket_reachable", return_value=False), patch.object(
+                cli, "free_gb", return_value=cli.DISK_WARN_GB - 1
+            ):
+                result = CliRunner().invoke(cli.cli, ["status", "--schedule", str(schedule)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("GB free", result.output)
+        self.assertIn("warning", result.output)
 
 
 

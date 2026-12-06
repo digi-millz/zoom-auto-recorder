@@ -104,6 +104,18 @@ recording cannot stop the output), so nothing below is waiting on a code change.
       timestamp. Timestamps are now honoured (one second of headroom), `cli` samples the middle and the last 2 s
       and raises `needs_attention` if either is black, and `launch_obs` defaults to *not* recording.
 
+- [x] The denylist is absolute (2026-12-06): `dialogs.pick` no longer lets a rule label override it, and the
+      `leave-confirm` rule (scope `meeting`, "Leave Meeting") was removed. It could only have fired on in-meeting
+      text and would have clicked Leave mid-recording; a test now pins deny over an explicit label.
+- [x] CI for the offline suite (2026-12-06): `.github/workflows/tests.yml` runs `pyflakes` and the 376-test
+      unittest suite on a Windows Python 3.13 runner for every push/PR.
+- [x] Disk pressure is visible (2026-12-06): `status` prints free space for the output folder and warns below
+      10 GB (`--json` carries `output_dir`/`free_gb`); `doctor.bat` flags any of the last five runs that did not
+      finish `done`.
+- [x] `cli.py` split (2026-12-06): `session.py` owns the recording pipeline and its pure helpers, `runner.py` owns
+      the per-entry loop; `cli.py` keeps the Click commands and is ~1 000 lines lighter. The call-site test now
+      scans both files; 376 tests green, pyflakes clean.
+
 ## Verification notes
 
 - Full suite: `.venv\Scripts\python.exe -m unittest discover -s tests -t .`
