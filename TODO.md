@@ -7,9 +7,13 @@ machine cannot provide: a live meeting or your unlocked desktop. The optional it
 
 ## Blocked on a live session
 
-Phase C = the seven items below, run from `docs/live-acceptance.md`. As of 2026-11-28 both tasks are registered
-and the runner (pid 11156) is live, so items 3–4 need only scheduled events, not setup; 1–2 and 6 need a real
-link, and 5 needs the desktop locked by hand. `docs/spikes.md` closes the one code question (re-pointing mid
+Phase C = the seven items below, each with its check in `docs/live-acceptance.md` under the same number. Measured
+2026-12-25: both tasks are registered (`schtasks /Query /XML` reads back `ZoomRecorder` with logon trigger,
+`ExecutionTimeLimit=PT0S`, `IgnoreNew`, restart 3 × 1 min, and `ZoomRecorder-watch` running `run --drain`), and the
+runner named in `schedule.json.lock` is alive (`main.py status` agrees) — the watchdog's 5-minute
+`another runner holds …` lines are the expected loss. Item 4 needs only scheduled events (the schedule currently
+holds no entries); 1–3, 5 and 7
+need a real link; 6 needs the desktop locked by hand. `docs/spikes.md` closes the one code question (re-pointing mid
 recording cannot stop the output), so nothing below is waiting on a code change.
 
 - [ ] **P4: 5-minute recording acceptance** — record a real meeting, then `python main.py verify "<file>"

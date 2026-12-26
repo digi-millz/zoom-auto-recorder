@@ -48,12 +48,15 @@ red suite should be caught before it reaches this machine. `pip install -e ".[de
    in one or two lines ("replacing the blind Enter with an OCR click + verification read; touching `dialogs.py`,
    `watcher.py`, 3 tests"). Then act without narrating each command; if the evidence forces a different plan, say so
    at that point. Never mutate files, services, or the user's desktop without having said what and why.
-2. **One runtime.** Python only. No C#/Rust/JS sidecars. OCR ladder is `pywinrt` → `winsdk` → `pytesseract`.
+2. **One runtime.** Python only. No C#/Rust/JS sidecars. OCR is `Windows.Media.Ocr` through `pywinrt`; the
+   `winsdk` and `pytesseract` rungs the plan allowed for are not implemented, so a missing `winrt` is the loud
+   `OCR failed: No module named 'winrt'` line, never a silent fallback.
 3. **Additive-only CLI.** No existing flag changes meaning. New behaviour gets a new flag or a JSON config key.
 4. **Never click blind.** No `keybd_event(VK_RETURN)` on a dialog, no fixed-fraction clicks. Every click comes
-   from a located label (UIA name or OCR word box), and every click is followed by a verification read.
-   Denylisted labels (`Cancel`, `Decline`, `Sign In`, `Switch Account`, `Leave`, `End Meeting`, `Remove`) lose to
-   the allowlist, always. No match → no click → `needs_attention`.
+   from a located label (an OCR word box — Zoom's CEF dialogs expose no UIA children), and every click is followed
+   by a verification read.
+   Denylisted labels (`Cancel`, `Decline`, `Sign In`, `Switch Account`, `Leave`, `Leave Meeting`, `End Meeting`,
+   `Remove`, `Exit`) lose to the allowlist, always. No match → no click → `needs_attention`.
 5. **Behaviour is data.** Dialog labels live in `rules.json`, not in code, so a Zoom relabel doesn't need a
    release.
 6. **Pure where possible.** Anything testable without Windows I/O is a pure function (`dialogs.pick`,

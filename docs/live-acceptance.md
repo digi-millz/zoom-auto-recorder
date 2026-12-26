@@ -1,7 +1,8 @@
 # Live acceptance
 
-The six checks that need a real meeting (or a locked desktop), with the exact commands and the output that proves
-each one. Everything else is covered by `python -m unittest discover -s tests -t .`
+The seven checks that need a real meeting (or a locked desktop), numbered like `TODO.md`'s "Blocked on a live
+session", with the exact commands and the output that proves each one. Everything else is covered by
+`python -m unittest discover -s tests -t .`
 
 Preconditions: OBS Studio running with the WebSocket server enabled (port 4455), the Zoom desktop client signed in,
 and a meeting you can host or join (passcode/disclaimer allowed — the point is that the dialogs appear).
@@ -28,7 +29,22 @@ Expect `verdict : PASS` (one video stream, audio present, duration within 10 %).
 
 Then look and listen: only the Zoom window, no desktop or notifications; voices only, no system sounds, no echo.
 
-## 2. P4 — OBS killed mid-meeting
+## 2. P4 — the meeting window closes while `Zoom.exe` stays resident
+
+Ending that same meeting proves this half too, provided the client is still alive afterwards
+(`tasklist /FI "IMAGENAME eq Zoom.exe"` lists it). The log must stop on the **window**, not the process:
+
+```
+no Zoom meeting window; stopping in 5s unless it returns
+Zoom meeting window closed
+```
+
+`Zoom process exited` instead means you proved the other branch — that one has been covered since 2026-11-15.
+Expect the usual remux/rename, the entry `done`, and a file that passes `verify`. This is the half the 2026-11-15
+spike could not reach: a `WM_CLOSE` to the CEF window did not actually close it, so the recorder correctly kept
+running.
+
+## 3. P4 — OBS killed mid-meeting
 
 Same recording, but halfway through:
 
@@ -39,12 +55,13 @@ taskkill /F /IM obs64.exe
 Expect in the runner log: `OBS stopped recording on its own … resuming as part 2`, then OBS relaunched and recording
 again into a second file. After the meeting: two files, both play, the second named `… (part 2)`.
 
-## 3. P6 — two unattended cycles
+## 4. P6 — two unattended cycles
 
-Schedule two meetings an hour apart; do not touch the machine. Expect both entries `done`, two verified files, two
-lines in `logs/runs.jsonl`, and `python main.py runs` showing both.
+Schedule two meetings an hour apart — `schedule.json` holds no entries as of 2026-12-25, so this check starts by
+adding them — and do not touch the machine. Expect both entries `done`, two verified files, two lines in
+`logs/runs.jsonl`, and `python main.py runs` showing both.
 
-## 4. P6 — runner killed mid-recording
+## 5. P6 — runner killed mid-recording
 
 During a recording:
 
@@ -55,13 +72,13 @@ Stop-Process -Id (Get-Content $env:ZAR\schedule.json.lock) -Force
 Restart the runner. Expect: `marked 1 interrupted entry/entries as failed`, the entry `failed`, and the untracked OBS
 recording surfaced (`--stop-orphan-recording` stops it). The mkv must play.
 
-## 5. P6 — locked session
+## 6. P6 — locked session
 
 Lock Windows (`Win+L`) before a scheduled start, leave it locked past the start time. Expect: exit 9, one clear log
-line ("the Windows session is locked"), no file, and the entry still `pending`. Unlock; the entry records within
+line (`the Windows session is locked`), no file, and the entry still `pending`. Unlock; the entry records within
 `--max-late` (600 s) if you unlock in time.
 
-## 6. Chat panel + transcript
+## 7. Chat panel + transcript
 
 Join a meeting without opening the chat by hand. Expect in the log:
 `clicking 'Chat' … to open the chat panel`, then `chat click verified`; the panel open and staying at the newest
@@ -71,4 +88,4 @@ produce **no** open click. If the log says `chat: no chat panel …` or `does no
 
 ## Record the result
 
-Paste the six outputs into `TODO.md`, tick the items, and delete this file if it has served its purpose.
+Paste the seven outputs into `TODO.md`, tick the items, and delete this file if it has served its purpose.

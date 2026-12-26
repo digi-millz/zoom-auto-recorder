@@ -458,6 +458,9 @@ markers, `.ics` parsing, disk preflight, UI token/Origin/Content-Type guards.
 
 ## Manual acceptance checklist
 
+`docs/live-acceptance.md` is the authoritative procedure — numbered to match `TODO.md`, with the exact commands and
+the output that proves each of the seven checks, including the ones added since this list. The short form:
+
 Run these once on the target machine; they cannot be automated here.
 
 1. `--dry-run` reports `OBS check failed` while OBS is closed, and the OBS

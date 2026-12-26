@@ -10,9 +10,11 @@ Base: `digi-millz/zoom-auto-recorder` @ `59ed3f1` (cloned here). Python 3.13, Cl
 > **Status: implemented (2026-11-14), extended since.** P1–P6 code is in place: joining, dialog handling, recording,
 > scheduling, operations, and the health/watchdog scripts; the measured evidence (dialog inventory, capture matrix,
 > audio) is in `docs/spikes.md` and the working rules in `AGENTS.md`. Read the plan for the reasoning. Post-plan
-> additions: in-meeting chat panel + OCR transcript (`chat.py`), per-event microphone, and the logon watchdog.
-> What remains is live acceptance plus three P7 items — auto-leave after a recording, Zoom-native recorder mode,
-> and the consent notice — tracked in `TODO.md`.
+> additions: in-meeting chat panel + OCR transcript (`chat.py`), per-event microphone, the logon watchdog, and teach
+> mode (`teach.py` + the UI card). One planned module was **dropped after measurement**: `uia.py` — Zoom renders its
+> dialogs with CEF and exposes no child controls, so the matcher reads pixels through `ocr.py` only. What remains is
+> live acceptance plus three P7 items — auto-leave after a recording, Zoom-native recorder mode, and the consent
+> notice — tracked in `TODO.md`.
 
 ---
 
@@ -58,7 +60,7 @@ no remux/rename/duration check.
 | --- | --- | --- |
 | Recording | OBS + obs-websocket v5 | the only option with **per-process** audio (`Application Audio Capture` on `zoom.exe`) + HW encode + crash-safe mkv + remote start/stop |
 | Join | native client, `zoommtg://…&pwd=…` | deterministic; the web client depends on *host* settings we don't control |
-| Dialog dismissal | UIA → **OCR** → template → nothing | must read the dialog; Enter/fraction-clicking is unfixable by tuning |
+| Dialog dismissal | **OCR** → template → nothing (UIA: no child controls to read) | must read the dialog; Enter/fraction-clicking is unfixable by tuning |
 | Scheduling | `zoneinfo` + RRULE (`dateutil`) | "every 2 weeks" isn't cron; DST must not shift 10:00 local |
 | Storage | keep `schedule.json`, extend entries | 85 tests already cover it; SQLite buys nothing here |
 | Stack | Python 3.13, extend in place | 3 815 tested lines beat a greenfield rewrite |
@@ -91,22 +93,21 @@ Non-negotiables while merging: one runtime, one process model (runner + watcher 
 ```mermaid
 flowchart LR
   UI["ui.html + webui.py<br/>localhost, token-guarded"] --> ST["store.py<br/>schedule.json"]
-  ST --> RUN["cli.py run<br/>resident runner, lock"]
+  ST --> RUN["runner.py<br/>resident runner, lock<br/>one session via session.py"]
   RUN --> SCH["scheduler.py<br/>zoneinfo + RRULE"]
   RUN --> JOIN["window_manager.py<br/>zoommtg launch, discovery, maximise"]
-  JOIN --> WATCH["dialogs.py<br/>session-wide watcher 700 ms"]
+  JOIN --> WATCH["watcher.py<br/>session loop, 700 ms → dialogs.py"]
   WATCH --> CAP["win_capture.py<br/>PrintWindow / ImageGrab"]
   WATCH --> OCR["ocr.py<br/>Windows.Media.Ocr"]
-  WATCH --> UIA["uia.py<br/>UIA tree, optional fast path"]
   WATCH --> RULES["rules.json<br/>allowlist / denylist / max-fires"]
-  WATCH --> INPUT["SendInput click at text box"]
+  WATCH --> INPUT["window_manager.click_at<br/>mouse_event at the OCR box"]
   RUN --> OBS["obs_controller.py<br/>scene bootstrap + record"]
   OBS --> STUDIO["OBS Studio<br/>window capture + app audio"]
   RUN --> POST["postprocess.py<br/>remux, rename, ffprobe"]
   RUN --> LOG["logs/, shots/"]
 ```
 
-New modules: `dialogs.py`, `ocr.py`, `win_capture.py`, `uia.py`, `scene.py`, `postprocess.py`, `rules.json`,
+New modules: `dialogs.py`, `ocr.py`, `win_capture.py`, `scene.py`, `postprocess.py`, `rules.json`,
 `tests/test_dialogs.py`. Modified: `cli.py` (watcher replaces the 20 s thread), `window_manager.py` (drop the blind
 click paths), `store.py` (entry fields), `scheduler.py` (zoneinfo + RRULE), `webui.py`/`ui.html` (new fields,
 next-occurrence preview).
@@ -183,8 +184,7 @@ If OCR on `zRichMsgBoxClass` is bad, the plan shifts to template-matching for th
 * `win_capture.py` — `grab(hwnd) -> Image`; DPI awareness (`SetProcessDpiAwarenessContext`, PerMonitorV2) set at
   process start; PrintWindow first, ImageGrab + foreground-raise fallback; `is_black()` check.
 * `ocr.py` — `words(image) -> list[Word(text, box)]`.
-* `uia.py` — `buttons(hwnd) -> list[(name, rect)]`; returns `[]` on failure, never raises.
-* `cli.py`: `inspect` command → dumps windows, UIA tree, OCR words, capture frames to `shots/`.
+* `cli.py`: `inspect` command → dumps each window's frame, OCR words and the click it would make to `shots/`.
 
 **Accept** `.venv\Scripts\python main.py inspect --url <link> --seconds 20` writes a complete dump from a live
 meeting; existing 85 tests still pass.
@@ -204,8 +204,8 @@ meeting; existing 85 tests still pass.
 ### P3 — Live dialog handling (the actual fix)
 
 * Delete `accept_prompt`'s Enter path and `_click_relative`'s fixed fractions. Keep `iter_windows`/class sets.
-* `dialogs.py::watch(...)` — loop every 700 ms from launch until the meeting window dies:
-  enumerate Zoom windows → for each prompt/prejoin/meeting window: UIA → OCR → template → click → **verify**
+* `dialogs.py::pick(...)` + `watcher.py` — loop every 700 ms from launch until the meeting window dies:
+  enumerate Zoom windows → for each prompt/prejoin/meeting window: OCR → template → click → **verify**
   (window gone or text changed) → retry other labels ≤ 3 → screenshot every attempt → on exhaustion emit
   `needs_attention` (exit code + GUI badge) instead of clicking blind.
 * `cli.py`: start the watcher *before* `find_meeting_window`, run it for the whole session, stop it in `finally`.
@@ -256,7 +256,7 @@ the next start recovers.
 ### P7 — Optional
 
 Zoom-native recorder mode (`Alt+R`, host/co-host only, best fidelity) behind `"recorder": "obs"|"zoom"`;
-template teach-mode in the GUI; chat notice "this meeting is being recorded" (consent hygiene).
+chat notice "this meeting is being recorded" (consent hygiene). Teach mode is shipped (`teach.py` + the UI card).
 
 ---
 
