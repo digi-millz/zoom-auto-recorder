@@ -102,7 +102,8 @@
   [hidden] { display: none !important; }
   .card.wide { grid-column: 1 / -1; }
   #out-form { justify-items: start; }
-  .settings-row { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+  .settings-row { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+                  justify-self: stretch; }
   #out-form button { justify-self: start; }
   code { font-size: 11px; background: var(--bg); border: 1px solid var(--border);
          border-radius: 4px; padding: 0 4px; }
@@ -114,7 +115,8 @@
         font: 12px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
   .hint { color: var(--muted); font-size: 12px; margin: 12px 0 0; }
   .entries { min-width: 0; overflow-x: auto; }
-  .entries-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+  .entries-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; flex-wrap: wrap; }
+  #log-path { overflow-wrap: anywhere; }
   .teach-row { display: flex; align-items: center; gap: 12px; padding: 10px 0;
                border-top: 1px solid var(--border); flex-wrap: wrap; }
   .teach-row img { width: 180px; height: auto; border: 1px solid var(--border); border-radius: 4px; }
@@ -169,6 +171,7 @@
   .field-error { color: var(--err); font-size: 12px; display: block; }
   .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
   .badge-when { color: var(--muted); font-size: 11px; display: block; }
+  .badge.spent { background: transparent; border: 1px solid var(--border); color: var(--muted); }
   .runs-table td { vertical-align: top; }
   .ok { color: var(--ok); }
   .bad { color: var(--err); }
@@ -182,14 +185,26 @@
   @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
   @media (max-width: 700px) {
     main { padding: 12px; }
-    .entries table, .entries thead, .entries tbody, .entries tr, .entries td { display: block; }
-    .entries thead { display: none; }
-    .entries tr { border: 1px solid var(--border); border-radius: 8px; padding: 8px;
-                  margin-bottom: 8px; }
-    .entries td { border: 0; padding: 3px 0; max-width: none; white-space: normal;
-                  overflow: visible; }
-    .entries td.link { max-width: none; }
-    .entries td::before { content: attr(data-label) " "; color: var(--muted); font-size: 11px; }
+    header { padding: 12px; }
+    .entries table, .runs-table,
+    .entries thead, .runs-table thead,
+    .entries tbody, .runs-table tbody,
+    .entries tr, .runs-table tr,
+    .entries td, .runs-table td { display: block; }
+    .entries thead, .runs-table thead { display: none; }
+    .entries tr, .runs-table tr { border: 1px solid var(--border); border-radius: 8px;
+                                   padding: 8px; margin-bottom: 8px; }
+    .entries td, .runs-table td { border: 0; padding: 3px 0; max-width: none;
+                                  white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+    .entries td.link, .runs-table td.link { max-width: none; }
+    .entries td::before, .runs-table td::before {
+      content: attr(data-label) " "; color: var(--muted); font-size: 11px;
+    }
+    .day .badge { font-size: 9px; padding: 0 4px; }
+    .hero h2 { font-size: 18px; }
+    #toast { right: 12px; bottom: 12px; max-width: calc(100vw - 24px); }
+    .settings-row { grid-template-columns: 1fr; }
+    td.is-empty { display: none; }
   }
 </style>
 </head>
@@ -391,7 +406,6 @@
   <section class="card" id="runs-card">
     <div class="entries-head">
       <h2>Recent runs</h2>
-      <span class="hint" id="runs-path"></span>
       <span class="hint" id="runs-count"></span>
       <button type="button" id="btn-all-runs" hidden>All runs</button>
       <div class="menu-wrap">
@@ -512,7 +526,7 @@ let view = new Date();
 view.setDate(1);
 
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-function scrollTo(node) {
+function scrollToNode(node) {
   if (node) node.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth", block: "center" });
 }
 function toast(message, isError) {
@@ -648,8 +662,12 @@ function renderHero() {
   updateEta();
 }
 
+let activeTab = null;
+
 function showTab(name, persist = true) {
   const valid = ["calendar", "runs", "admin"].includes(name) ? name : "calendar";
+  const changed = valid !== activeTab;
+  activeTab = valid;
   for (const button of document.querySelectorAll(".tab")) {
     const on = button.dataset.tab === valid;
     button.setAttribute("aria-selected", String(on));
@@ -658,6 +676,7 @@ function showTab(name, persist = true) {
   for (const panel of document.querySelectorAll(".tabpanel")) {
     panel.hidden = panel.id !== `tab-${valid}`;
   }
+  if (changed) window.scrollTo({ top: 0, behavior: "auto" });
   if (persist) localStorage.setItem("zoom-recorder-tab", valid);
 }
 
@@ -672,7 +691,7 @@ function openMore(open) {
 
 function openAddForm() {
   showTab("calendar");
-  scrollTo($("add-card"));
+  scrollToNode($("add-card"));
   $("f-url").focus();
 }
 
@@ -784,6 +803,10 @@ async function renderCalendar(force) {
     if (dayItems.length) {
       const badge = document.createElement("span");
       badge.className = "badge";
+      const spent = dayItems.every(({ entry }) =>
+        ["done", "failed", "missed"].includes(entry.status)
+      );
+      if (spent) badge.classList.add("spent");
       badge.textContent = dayItems.length === 1
         ? (dayItems[0].item.start || "").slice(11)
         : `${dayItems.length} events`;
@@ -799,11 +822,11 @@ async function renderCalendar(force) {
       if (dayItems.length === 1) {
         // One event on this day: open it. A repeat opens its series, whose first start is what the form shows.
         startEdit(dayItems[0].entry);
-        scrollTo($("add-form"));
+        scrollToNode($("add-form"));
         return;
       }
       if (dayItems.length > 1) {
-        scrollTo($("rows"));
+        scrollToNode($("rows"));
         toast(`${dayItems.length} events on ${key} — pick one below to edit or see its file`);
         return;
       }
@@ -870,6 +893,7 @@ function renderEntries() {
     note.className = "note";
     note.dataset.label = "Note";
     note.textContent = entry.note || "";
+    if (!note.textContent) note.classList.add("is-empty");
 
     const link = document.createElement("td");
     link.className = "link";
@@ -887,6 +911,7 @@ function renderEntries() {
     file.dataset.label = "File";
     file.textContent = entry.last_path || "";
     file.title = entry.last_path || "";
+    if (!file.textContent) file.classList.add("is-empty");
 
     const actions = document.createElement("td");
     actions.className = "actions row-actions";
@@ -1074,7 +1099,7 @@ function startEdit(entry) {
   updateRepeatUI();
   showTab("calendar");
   openMore(true);
-  scrollTo($("add-card"));
+  scrollToNode($("add-card"));
   $("f-url").focus();
   toast(`editing ${entry.start} — Save changes or Cancel`);
 }
@@ -1459,6 +1484,7 @@ $("show-all").addEventListener("change", renderEntries);
 
 let formDirty = false;
 let lastRuns = [];
+let lastRunsFile = "";
 let rulesKey = "";
 let runsKey = "";
 let runsExpanded = false;
@@ -1514,17 +1540,24 @@ function fmtSize(bytes) {
 function runRow(run) {
   const row = document.createElement("tr");
   const when = document.createElement("td");
+  when.dataset.label = "When";
   when.textContent = String(run.ts || "").replace("T", " ");
   const status = document.createElement("td");
+  status.dataset.label = "Status";
   status.appendChild(statusPill(run.status || "?"));
   const length = document.createElement("td");
+  length.dataset.label = "Length";
   length.textContent = fmtDuration(run.seconds);
   const size = document.createElement("td");
+  size.dataset.label = "Size";
   size.textContent = fmtSize(run.size);
+  if (!size.textContent) size.classList.add("is-empty");
   const file = document.createElement("td");
+  file.dataset.label = "File";
   file.className = "file";
   file.textContent = run.path ? String(run.path).split(/[\\/]/).pop() : "";
   file.title = run.path || "";
+  if (!file.textContent) file.classList.add("is-empty");
   const actions = document.createElement("td");
   actions.className = "row-actions";
   if (run.report) {
@@ -1581,7 +1614,8 @@ async function renderRuns() {
   try {
     const data = await api("/api/runs?limit=20");
     lastRuns = data.runs || [];
-    $("runs-path").textContent = data.file || "";
+    lastRunsFile = data.file || "";
+    $("runs-menu").title = lastRunsFile ? `Run log: ${lastRunsFile}` : "More";
     const shown = runsExpanded ? lastRuns : lastRuns.slice(0, 5);
     $("runs-count").textContent = lastRuns.length > 5 ? `${shown.length} of ${lastRuns.length}` : "";
     const all = $("btn-all-runs");
@@ -1621,7 +1655,8 @@ document.addEventListener("click", (event) => {
 $("btn-clear-runs").addEventListener("click", async () => {
   $("runs-menu-panel").hidden = true;
   $("runs-menu").setAttribute("aria-expanded", "false");
-  if (!confirm("Clear the run history? Recordings, reports and screenshots are kept.")) return;
+  const where = lastRunsFile ? `\n\n${lastRunsFile}` : "";
+  if (!confirm(`Clear the run history?${where}\n\nRecordings, reports and screenshots are kept.`)) return;
   try {
     const result = await api("/api/runs", { method: "DELETE" });
     runsKey = "";
