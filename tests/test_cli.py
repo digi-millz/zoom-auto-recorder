@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from click.testing import CliRunner
 
@@ -322,6 +322,77 @@ class DiskPreflightTests(unittest.TestCase):
         self.assertEqual(result.exit_code, cli.EXIT_DISK)
 
 
+class WatcherLifecycleTests(unittest.TestCase):
+    """A failed join must not leave the dialog watcher polling the desktop."""
+
+    class FakeWatcher:
+        instances: list["WatcherLifecycleTests.FakeWatcher"] = []
+
+        def __init__(self, **kwargs) -> None:
+            self.started = False
+            self.stopped = False
+            self.prejoin_title = None
+            type(self).instances.append(self)
+
+        def start(self) -> None:
+            self.started = True
+
+        def stop(self) -> None:
+            self.stopped = True
+
+        def summary(self) -> dict:
+            return {}
+
+    def setUp(self) -> None:
+        self.FakeWatcher.instances.clear()
+
+    def record(self, tmp: str, **overrides):
+        options = dict(
+            url="https://zoom.us/j/123456789",
+            output_path=Path(tmp),
+            config=cli.ObsConfig(),
+            obs_exe=None,
+            launch_mode="zoommtg",
+            join_timeout=0.01,
+            join_delay=0.0,
+            max_duration=0.0,
+            close_grace=0.0,
+            keep_recording_on_interrupt=False,
+            min_free_gb=0.0,
+            email="me@example.com",
+        )
+        options.update(overrides)
+        with patch.object(cli, "DialogWatcher", self.FakeWatcher), patch.object(
+            cli, "desktop_locked", return_value=False
+        ), patch.object(cli, "is_windows", return_value=True), patch.object(
+            cli, "clear_crash_flag"
+        ), patch.object(cli, "launch_meeting"):
+            return cli._record_session(**options)
+
+    def test_a_join_timeout_stops_the_watcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(
+                cli, "find_meeting_window", side_effect=cli.WindowNotFound("no meeting")
+            ):
+                result = self.record(tmp)
+        self.assertEqual(result.exit_code, cli.EXIT_NO_WINDOW)
+        watcher = self.FakeWatcher.instances[0]
+        self.assertTrue(watcher.started)
+        self.assertTrue(watcher.stopped, "the watcher outlived a 2026-12-08 join timeout and kept clicking")
+
+    def test_an_obs_failure_before_recording_stops_the_watcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cli, "find_meeting_window", return_value=MEETING), patch.object(
+                cli, "maximize"
+            ), patch.object(cli, "ObsController") as controller, patch.object(
+                cli, "is_obs_running", return_value=False
+            ), patch.object(cli, "find_obs_exe", return_value=None):
+                controller.return_value.connect.side_effect = cli.ObsError("down")
+                result = self.record(tmp)
+        self.assertEqual(result.exit_code, cli.EXIT_OBS)
+        self.assertTrue(self.FakeWatcher.instances[0].stopped)
+
+
 class RecordingNameTests(unittest.TestCase):
     def test_generic_window_title_falls_back_to_the_meeting_id(self) -> None:
         # The waiting room and webinar windows are both titled "Zoom Workplace" / "Zoom Webinar".
@@ -573,3 +644,112 @@ class ObsPasswordTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlatformResolutionTests(unittest.TestCase):
+    """An unknown or contradictory link fails before anything is launched."""
+
+    def record(self, url, **overrides):
+        with tempfile.TemporaryDirectory() as temp:
+            options = dict(
+                url=url,
+                output_path=Path(temp),
+                config=cli.ObsConfig(),
+                obs_exe=None,
+                launch_mode="zoommtg",
+                join_timeout=1.0,
+                join_delay=0.0,
+                max_duration=0.0,
+                close_grace=0.0,
+                keep_recording_on_interrupt=False,
+                min_free_gb=0.0,
+            )
+            options.update(overrides)
+            with patch.object(cli, "desktop_locked", return_value=False), patch.object(
+                cli, "is_windows", return_value=True
+            ), patch.object(cli, "clear_crash_flag"):
+                return cli._record_session(**options)
+
+    def test_a_link_no_platform_claims_fails_loudly(self):
+        with patch.object(cli, "launch_meeting") as launch, patch.object(
+            cli, "browser"
+        ) as browser_module:
+            result = self.record("https://example.com/webinar")
+        self.assertEqual(result.exit_code, 1)
+        launch.assert_not_called()
+        browser_module.launch.assert_not_called()
+
+    def test_an_explicit_platform_that_contradicts_the_link_is_refused(self):
+        with patch.object(cli, "launch_meeting") as launch:
+            result = self.record("https://meet.google.com/abc-defg-hij", platform="zoom")
+        self.assertEqual(result.exit_code, 1)
+        launch.assert_not_called()
+
+    def test_a_failed_watcher_setup_closes_the_browser(self):
+        session = MagicMock()
+        with patch.object(cli.browser, "find_browser", return_value=cli.browser.Browser(Path("chrome.exe"))), patch.object(
+            cli.browser, "launch", return_value=session
+        ), patch.object(cli.dialogs, "load_rules", side_effect=RuntimeError("bad rules")):
+            with self.assertRaises(RuntimeError):
+                self.record("https://meet.google.com/abc-defg-hij")
+        session.close.assert_called_once()
+
+    def test_a_zoom_registration_page_is_refused_not_waited_on(self):
+        with patch.object(cli, "launch_meeting") as launch, patch.object(
+            cli.browser, "launch"
+        ) as browser_launch:
+            result = self.record("https://zoom.us/webinar/register/WN_abc123")
+        self.assertEqual(result.exit_code, 1)
+        launch.assert_not_called()
+        browser_launch.assert_not_called()
+
+    def test_a_pasted_zoom_invitation_is_recognised_as_zoom(self):
+        text = "Join Zoom Meeting\nhttps://us06web.zoom.us/j/81234567890?pwd=abc"
+        watcher = MagicMock()
+        with patch.object(cli, "launch_meeting") as launch, patch.object(
+            cli, "DialogWatcher", return_value=watcher
+        ), patch.object(cli, "find_meeting_window", side_effect=cli.WindowNotFound("none")):
+            result = self.record(text)
+        self.assertEqual(result.exit_code, cli.EXIT_NO_WINDOW)
+        launch.assert_called_once()
+        self.assertIn("/j/81234567890", launch.call_args.args[0])
+
+
+class BrowserScanTests(unittest.TestCase):
+    def test_only_the_meeting_window_is_scanned_not_a_browser_bubble(self):
+        page = WindowInfo(31, 77, "Meet - abc-defg-hij", "Chrome_WidgetWin_1", True, 1280, 900)
+        bubble = WindowInfo(32, 77, "Translate page from Russian?", "Chrome_WidgetWin_1", True, 420, 200)
+        with patch.object(cli, "iter_profile_windows", return_value=[bubble, page]):
+            windows = cli._browser_windows(Path("C:/profiles/meet"))
+        self.assertEqual([w.hwnd for w in windows], [page.hwnd])
+
+    def test_no_window_yields_an_empty_scan(self):
+        empty = WindowInfo(33, 77, "", "Chrome_WidgetWin_0", True, 0, 0)
+        with patch.object(cli, "iter_profile_windows", return_value=[empty]):
+            self.assertEqual(cli._browser_windows(Path("C:/profiles/meet")), [])
+
+
+class RunLogClearTests(unittest.TestCase):
+    def test_clear_removes_the_history_and_the_reports(self):
+        with tempfile.TemporaryDirectory() as temp:
+            schedule = Path(temp) / "schedule.json"
+            schedule.write_text("{}", encoding="utf-8")
+            cli.append_run(schedule, {"ts": "2026-12-29T10:00:00", "status": "done"})
+            cli.append_run(schedule, {"ts": "2026-12-29T11:00:00", "status": "failed"})
+            reports = Path(temp) / "logs" / "reports"
+            reports.mkdir(parents=True)
+            (reports / "a.html").write_text("x", encoding="utf-8")
+            (reports / "b.html").write_text("x", encoding="utf-8")
+            result = CliRunner().invoke(
+                cli.cli, ["runs", "--clear", "--reports", "--schedule", str(schedule)]
+            )
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("cleared 2 run record(s)", result.output)
+            self.assertIn("cleared 2 report(s)", result.output)
+            self.assertFalse((Path(temp) / "logs" / "runs.jsonl").exists())
+            self.assertEqual(list(reports.glob("*.html")), [])
+
+    def test_reports_without_clear_is_a_usage_error(self):
+        result = CliRunner().invoke(cli.cli, ["runs", "--reports", "--schedule", "x.json"])
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("--clear", result.output)

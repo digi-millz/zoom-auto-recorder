@@ -11,6 +11,8 @@ Base: `digi-millz/zoom-auto-recorder` @ `59ed3f1` (cloned here). Python 3.13, Cl
 > scheduling, operations, and the health/watchdog scripts; the measured evidence (dialog inventory, capture matrix,
 > audio) is in `docs/spikes.md` and the working rules in `AGENTS.md`. Read the plan for the reasoning. Post-plan
 > additions: in-meeting chat panel + OCR transcript (`chat.py`), per-event microphone, and the logon watchdog.
+> Post-plan additions also include Demio and Google Meet (recorded from a dedicated browser profile, with a
+> registration-wall handler) and the phased UI re-layout in `TODO.md` → "UI layout".
 > What remains is live acceptance plus three P7 items — auto-leave after a recording, Zoom-native recorder mode,
 > and the consent notice — tracked in `TODO.md`.
 

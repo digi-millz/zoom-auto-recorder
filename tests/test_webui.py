@@ -109,6 +109,69 @@ class WebUiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(json.loads(body)["entry"]["mic"])
 
+    def test_a_browser_link_is_accepted_and_keeps_its_platform(self) -> None:
+        status, body = self.request(
+            "/api/entries",
+            method="POST",
+            payload={
+                "when": "2026-11-09 10:00",
+                "url": "https://my.demio.com/ref/AbCdEf123",
+                "note": "webinar",
+            },
+        )
+        self.assertEqual(status, 201)
+        entry = json.loads(body)["entry"]
+        self.assertEqual(entry["platform"], "demio")
+        code, body = self.request_error(
+            "/api/entries",
+            method="POST",
+            payload={
+                "when": "2026-11-09 10:00",
+                "url": "https://meet.google.com/abc-defg-hij",
+                "platform": "zoom",
+            },
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("not Zoom", body)
+
+    def test_the_registration_name_round_trips_through_the_api(self) -> None:
+        status, body = self.request(
+            "/api/entries",
+            method="POST",
+            payload={
+                "when": "2026-11-09 10:00",
+                "url": "https://my.demio.com/ref/AbCd",
+                "name": "  Ada   Lovelace ",
+            },
+        )
+        self.assertEqual(status, 201)
+        entry = json.loads(body)["entry"]
+        self.assertEqual(entry["name"], "Ada Lovelace")
+        status, body = self.request(
+            f"/api/entries/{entry['id']}", method="POST", payload={"name": "Ada King"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["entry"]["name"], "Ada King")
+
+        status, body = self.request(
+            "/api/settings", method="POST", payload={"name": "Ada King"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["name"], "Ada King")
+        status, body = self.request("/api/status")
+        self.assertEqual(json.loads(body)["default_name"], "Ada King")
+
+    def test_a_demio_link_prefills_the_form(self) -> None:
+        status, body = self.request(
+            "/api/parse-invite",
+            method="POST",
+            payload={"text": "https://my.demio.com/ref/AbCdEf123"},
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["url"], "https://my.demio.com/ref/AbCdEf123")
+        self.assertEqual(data["platform"], "demio")
+
     def test_invalid_date_is_rejected(self):
         code, body = self.request_error(
             "/api/entries",
@@ -465,6 +528,18 @@ class WebUiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(runs[0]["size"], 10)
         self.assertEqual(runs[0]["report"], str(report))
+
+    def test_clearing_runs_empties_the_history(self) -> None:
+        self.write_run({"status": "done", "ts": "2026-11-30T12:00:00"})
+        self.write_run({"status": "failed", "ts": "2026-11-30T13:00:00"})
+        code, _ = self.request_error("/api/runs", method="DELETE", token=False)
+        self.assertEqual(code, 401)
+        status, body = self.request("/api/runs", method="DELETE")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["removed"], 2)
+        status, body = self.request("/api/runs")
+        self.assertEqual(json.loads(body)["runs"], [])
+        self.assertFalse((self.dir / "logs" / "runs.jsonl").exists())
 
     def test_a_report_is_served_only_when_a_run_names_it(self) -> None:
         report = self.dir / "rec" / "report.html"

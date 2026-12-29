@@ -1,4 +1,6 @@
-"""Bootstrap the OBS scene so a recording is the Zoom window and Zoom audio — nothing else.
+"""Bootstrap the OBS scene so a recording is the meeting window and that application's audio — nothing else.
+
+The window and its process come from ``platforms``: Zoom's client window or the recorder's own browser profile.
 
 Measured on OBS 33.0.0 / obs-websocket 5.7.6 against the live Zoom client (see ``docs/spikes.md``):
 
@@ -18,6 +20,8 @@ import logging
 from typing import Any, Callable, Mapping
 
 from obswebsocket import requests
+
+import platforms
 from window_manager import WindowInfo
 
 log = logging.getLogger(__name__)
@@ -53,10 +57,21 @@ def composite(window: WindowInfo, exe: str = "Zoom.exe") -> str:
     return f"{window.title}:{window.cls}:{exe}"
 
 
-def window_settings(window: WindowInfo) -> dict[str, Any]:
-    """Capture settings for the Zoom meeting window."""
+def names(platform: platforms.Platform) -> dict[str, str]:
+    """OBS scene/source names for a platform, so a browser recording is not filed under Zoom's sources."""
+    if platform.id == platforms.ZOOM.id:
+        return {"scene": SCENE_NAME, "window_source": WINDOW_SOURCE, "audio_source": AUDIO_SOURCE}
     return {
-        "window": composite(window),
+        "scene": f"{platform.label} recorder",
+        "window_source": f"{platform.label} window",
+        "audio_source": f"{platform.label} audio",
+    }
+
+
+def window_settings(window: WindowInfo, exe: str = "Zoom.exe") -> dict[str, Any]:
+    """Capture settings for the meeting window (Zoom's client or the launched browser)."""
+    return {
+        "window": composite(window, exe),
         "priority": CAPTURE_PRIORITY_TITLE,
         "method": CAPTURE_METHOD_DXGI,
         "capture_mode": "window",
@@ -64,9 +79,13 @@ def window_settings(window: WindowInfo) -> dict[str, Any]:
     }
 
 
-def audio_settings(window: WindowInfo) -> dict[str, Any]:
-    """Per-process audio: only Zoom's own output, not the whole desktop."""
-    return {"window": composite(window)}
+def audio_settings(window: WindowInfo, exe: str = "Zoom.exe") -> dict[str, Any]:
+    """Per-process audio: only this window's application, not the whole desktop.
+
+    A browser session runs in a dedicated profile, so the process OBS resolves from the window is the recorder's
+    own browser — not the user's other tabs and not their music player.
+    """
+    return {"window": composite(window, exe)}
 
 
 def _data(response: Any) -> Mapping[str, Any]:
@@ -86,6 +105,7 @@ def prepare(
     call: Call,
     window: WindowInfo,
     *,
+    exe: str = "Zoom.exe",
     scene: str = SCENE_NAME,
     window_source: str = WINDOW_SOURCE,
     audio_source: str = AUDIO_SOURCE,
@@ -106,8 +126,8 @@ def prepare(
     existing = {name: kind for name, kind in ((str(i.get("inputName")), str(i.get("inputKind"))) for i in inputs)}
 
     wanted = {
-        window_source: (WINDOW_KIND, window_settings(window)),
-        audio_source: (AUDIO_KIND, audio_settings(window)),
+        window_source: (WINDOW_KIND, window_settings(window, exe)),
+        audio_source: (AUDIO_KIND, audio_settings(window, exe)),
     }
     for name, (kind, settings) in wanted.items():
         if name not in existing:
@@ -142,7 +162,7 @@ def prepare(
     log.info(
         "OBS scene ready: %s (window=%s, method=%d, muted=%s, mic=%s)",
         scene,
-        composite(window),
+        composite(window, exe),
         CAPTURE_METHOD_DXGI,
         ",".join(muted) or "none",
         "on" if mic_on else "off",

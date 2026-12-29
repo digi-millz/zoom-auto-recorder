@@ -35,6 +35,7 @@ the road.
 .venv\Scripts\python.exe main.py status                            # runner pid, next event, OBS reachability
 .venv\Scripts\python.exe main.py inspect --url <link> --seconds 20 # window/OCR/capture dump + click decisions
 .venv\Scripts\python.exe main.py probe   --url <link>              # join, dismiss dialogs, report (no OBS)
+.venv\Scripts\python.exe main.py runs --clear [--reports]          # delete logs/runs.jsonl (and run reports)
 .venv\Scripts\python.exe -m pyflakes *.py tests/*.py               # static check (pip install pyflakes)
 ```
 
@@ -84,6 +85,22 @@ the road.
 - Zoom's toolbar **Chat button is a toggle**, and the word can also occur in a chat message. Open it only from
   the OCR word inside the toolbar band, never twice, and never again after a verified open whose composer OCR
   later loses (`watcher._chat_opened`) — a second click closes the panel the recording needs.
+- **A registration form is never submitted on hope.** `forms.decide` returns at most one effect; the watcher types
+  into a located field, reads the window back and only marks the field done when the value appears on that line.
+  A field that misses twice is a `needs_attention`, not a retry loop, and the submit button is not considered until
+  every field the page asks for is verified. Google's sign-in wall is deliberately out of scope (it needs a
+  password); the dedicated profile is the place to sign in once.
+- Browser platforms (Demio, Google Meet) are found **by profile, not by title**: Chrome and Edge share the class
+  `Chrome_WidgetWin_1`, so `iter_profile_windows` matches the `--user-data-dir` in the process command line and
+  only ever returns the recorder's own window. The profile lives under `%LOCALAPPDATA%\zoom-recorder\browser\` and
+  is closed when the session ends (WM_CLOSE, then terminate) — a rehearsal must not leave a Chrome window behind.
+  Browser session audio is OBS's per-process capture of that profile's process tree; if a file is silent, the
+  fallback is unmuting `Desktop Audio`.
+- Edge's first-run **"We are now syncing your browsing data…" flyout is its own top-level window** and it steals
+  the foreground: a click into a form field lost its keystrokes to the flyout (measured 2026-12-29, typing never
+  landed). `browser.command` carries `--disable-sync`/`--disable-background-networking`/`--disable-features=
+  msEdgeFirstRunExperience` to keep it away, and `window_manager.close_extra_profile_windows` closes anything else
+  the profile pops up (translate bubbles, promos) once the meeting window is known.
 - A `DialogWatcher`'s callables default to the **real** ones (`window_manager.type_text` → `keybd_event`,
   `clear_field`, `click_at`). A harness that injects only some of them types into whatever window has focus on the
   developer's desktop — measured 2026-11-20 as `me@example.comme@example.com…` in a live field. `tests/test_watcher.py`
@@ -97,7 +114,9 @@ the road.
 | `store.py` | `schedule.json` (entries + settings), recurrence roll-forward, lock, stop marker |
 | `scheduler.py` | date parsing, countdown |
 | `recurrence.py` | RRULE + timezone maths (the only place occurrences are computed) |
-| `window_manager.py` | zoommtg launch, window discovery/selection, maximise, `click_at`, `type_text` |
+|`platforms.py`|per-platform facts (URL hosts, window classes, rule scope, OBS exe) — pure|
+|`browser.py`|browser platforms: `--app` window in a dedicated profile, launched and closed by the session|
+|`window_manager.py`|zoommtg launch, window discovery/selection (by process or browser profile), maximise, `click_at`, `type_text`|
 | `obs_controller.py` | obs-websocket v5 client, record control, directory override, crash-marker guard |
 | `webui.py`, `ui.html` | localhost calendar/control panel (token-guarded, single instance) |
 | `notify.py` | opt-in webhook (done/failed/needs_attention/missed), never blocks a recording |
@@ -114,7 +133,8 @@ the road.
 | `report.py` | per-run HTML report: record + screenshots → one self-contained file (pure) |
 | `teach.py` | teach mode: unmatched-dialog screenshots → validated `rules.json` rule (pure) |
 | `chat.py` | in-meeting chat: panel state, located open/scroll clicks, OCR transcript (pure) |
-| `rules.json` | dialog labels and limits (data, not code) |
+|`forms.py`|registration wall: which field/button to fill or click, and when submitting is refused (pure)|
+|`rules.json`|dialog, registration and chat labels and limits (data, not code)|
 | `setup.bat` | one-shot per machine: venv, requirements, logon task + watchdog (idempotent, needs the user's terminal) |
 | `doctor.bat` | read-only health screen: runner, OBS, OCR, tasks, last runs, newest files |
 | `assets/` | `zoom-recorder.ico` (+ `.png` preview) — the shortcut icon, drawn by `tools/make_icon.py` |

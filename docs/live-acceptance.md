@@ -1,6 +1,6 @@
 # Live acceptance
 
-The six checks that need a real meeting (or a locked desktop), with the exact commands and the output that proves
+The checks that need a real meeting (or a locked desktop), with the exact commands and the output that proves
 each one. Everything else is covered by `python -m unittest discover -s tests -t .`
 
 Preconditions: OBS Studio running with the WebSocket server enabled (port 4455), the Zoom desktop client signed in,
@@ -69,6 +69,25 @@ message; and a message in `<recordings folder>\<stamp>_chat.txt`. A second meeti
 produce **no** open click. If the log says `chat: no chat panel …` or `does not show its composer`, run
 `main.py inspect --url …` in that meeting and put the real labels into `rules.json` → `"chat"`.
 
+## 7. Browser platform — one Demio or one Google Meet session (NOT YET RUN)
+
+The adapter exists and is unit-tested, but no real webinar has been recorded with it. Do this before trusting a
+scheduled browser entry:
+
+```powershell
+.venv\Scripts\python.exe main.py probe --url "<demio unique join link or meet link>" --auto-accept --observe 20
+```
+
+Expect: Edge/Chrome opens in its own `--app` window under `%LOCALAPPDATA%\zoom-recorder\browser\<platform>`, the
+log shows the located click (`Join Room` / `Join now` / `Turn off microphone`) with `click verified`, and the
+command closes that browser on exit. For a **registration wall** (a page asking for name/email before the join),
+run the same probe with `--name "First Last" --email you@example.com` and expect a located click on each field,
+`registration: <field> field confirmed` for every one, then `Register` — never a submit with an unconfirmed field.
+Then record five minutes with `record --url … --platform <id>` and check
+`main.py verify` for one video stream, audio present, and a picture that is the webinar — not a green room, not
+black. If the log says `without a join/mute control`, the page showed no label from
+`rules.json` → `"scope": "browser"`: run `main.py inspect --url … --platform <id>` and add the real label there.
+
 ## Record the result
 
-Paste the six outputs into `TODO.md`, tick the items, and delete this file if it has served its purpose.
+Paste the outputs into `TODO.md`, tick the items, and delete this file if it has served its purpose.

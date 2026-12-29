@@ -24,9 +24,12 @@ from rich.console import Console
 from rich.logging import RichHandler
 from rich.table import Table
 
+import browser
 import chat
+import forms
 import invite
 import notify
+import platforms
 import zoom_account
 
 from obs_controller import (
@@ -64,16 +67,19 @@ from store import (
     ScheduleStore,
     StoreError,
     append_run,
+    clear_runs,
     clear_stop,
     next_action,
     read_runs,
     request_stop,
+    run_reports_dir,
     split_entry_spec,
     stop_requested,
 )
 from window_manager import (
     WindowInfo,
     WindowNotFound,
+    close_extra_profile_windows,
     close_window,
     current_meeting_window,
     desktop_locked,
@@ -81,10 +87,13 @@ from window_manager import (
     find_meeting_window,
     find_process,
     is_windows,
+    iter_profile_windows,
     iter_windows,
     launch_meeting,
     maximize,
+    profile_pids,
     restore_window,
+    select_browser_window,
     show_window,
     to_zoommtg,
 )
@@ -228,6 +237,38 @@ def waiting_room_expired(entered: float | None, now: float, timeout: float) -> b
     return bool(timeout) and entered is not None and now - entered >= timeout
 
 
+def _browser_windows(profile: Path) -> list[WindowInfo]:
+    """The profile's meeting window, never a popup from the same profile.
+
+    Chrome/Edge put bubbles (``Translate page from Russian?``, password prompts) in their own top-level
+    ``Chrome_WidgetWin_1`` window. Measuring them as dialogs would OCR the bubble and raise needs_attention for a
+    page that is fine; the meeting is the largest titled frame, which is also the one OBS captures.
+    """
+    window = select_browser_window(iter_profile_windows(profile), allow_hidden=True)
+    return [window] if window is not None else []
+
+
+def _close_browser(session: browser.BrowserSession | None) -> None:
+    """Close the browser this session opened. Idempotent, and its failures never mask the session's outcome."""
+    if session is None:
+        return
+    try:
+        session.close()
+    except Exception as exc:  # noqa: BLE001 - a browser that will not close is a warning, not an exit code
+        log.warning("could not close the recording browser: %s", exc)
+
+
+def _session_alive(platform: platforms.Platform, profile_dir: Path | None) -> bool:
+    """Whether the platform's process is still running.
+
+    A browser is not "exited" until its profile's processes are gone: Chrome keeps a helper process after the last
+    window closes, and a closed tab on another window is not the meeting ending either — the window check decides.
+    """
+    if platform.kind == platforms.BROWSER:
+        return bool(profile_dir and profile_pids(profile_dir))
+    return find_process(platform.process_names[0]) is not None
+
+
 def _monitor(
     controller: ObsController,
     max_duration: float,
@@ -235,6 +276,8 @@ def _monitor(
     should_stop: Callable[[], bool] = lambda: False,
     extra_classes: tuple[str, ...] = (),
     title_pattern=None,
+    platform: platforms.Platform = platforms.ZOOM,
+    profile_dir: Path | None = None,
     on_window_change: Callable[[object], None] | None = None,
     waiting_room_timeout: float = 0.0,
     output_path: Path | None = None,
@@ -272,22 +315,27 @@ def _monitor(
             return EXIT_OK
 
         window = current_meeting_window(
-            extra_classes=extra_classes, title_pattern=title_pattern, allow_hidden=True
+            platform=platform,
+            profile_dir=profile_dir,
+            extra_classes=extra_classes,
+            title_pattern=title_pattern,
+            allow_hidden=True,
         )
         if window is None:
             current = None
             waiting_since = None
-            if find_process() is None:
-                log.info("Zoom process exited")
+            if not _session_alive(platform, profile_dir):
+                log.info("%s exited", platform.label)
                 return EXIT_OK
             if gone_since is None:
                 gone_since = now
                 log.info(
-                    "no Zoom meeting window; stopping in %.0fs unless it returns",
+                    "no %s meeting window; stopping in %.0fs unless it returns",
+                    platform.label,
                     close_grace,
                 )
             elif now - gone_since >= close_grace:
-                log.info("Zoom meeting window closed")
+                log.info("%s meeting window closed", platform.label)
                 return EXIT_OK
         else:
             gone_since = None
@@ -455,11 +503,25 @@ def _preflight(
     output_dir: Path,
     config: ObsConfig,
     obs_exe: str | None,
+    *,
+    platform: platforms.Platform = platforms.ZOOM,
+    browser_exe: str | None = None,
 ) -> int:
     console.rule("[bold]preflight")
     rows = [
-        ("zoom url", url),
-        ("zoommtg url", zoom_target or "(browser fallback)"),
+        ("link", url),
+        ("platform", platform.label),
+    ]
+    if platform.kind == platforms.BROWSER:
+        found = browser.find_browser(browser_exe)
+        rows += [
+            ("browser", str(found.exe) if found else "(not found: install Chrome/Edge)"),
+            ("profile", str(browser.profile_dir(platform.id))),
+            ("obs window exe", found.exe.name if found else "(unknown)"),
+        ]
+    else:
+        rows.append(("zoommtg url", zoom_target or "(browser fallback)"))
+    rows += [
         ("start", f"{target:%Y-%m-%d %H:%M}"),
         ("output dir", str(output_dir)),
         ("obs endpoint", f"{config.host}:{config.port}"),
@@ -585,6 +647,9 @@ def _record_session(
     steal_meeting: bool = True,
     quality: str = "auto",
     mic: bool = False,
+    platform: str | None = None,
+    browser_exe: str | None = None,
+    registration_name: str | None = None,
 ) -> SessionResult:
     """Open the meeting, record it, stop when the window closes. Never raises Exit."""
     should_stop = should_stop or (lambda: False)
@@ -614,7 +679,7 @@ def _record_session(
             return SessionResult(EXIT_DISK)
 
     if not is_windows():
-        log.error("this tool drives the Windows Zoom client; Windows is required")
+        log.error("window capture and clicking require Windows")
         return SessionResult(1)
 
     # A locked session makes every window capture black, so this is caught before anything is launched rather
@@ -626,29 +691,77 @@ def _record_session(
         )
         return SessionResult(EXIT_SESSION)
 
-    # A pasted invite carries the passcode in prose; canonicalise once so the URI has ?pwd= and no dialog is
-    # needed. An unparseable URL is left exactly as given (the browser fallback may still handle it).
+    # A pasted Zoom invite carries the passcode in prose; canonicalise once so the URI has ?pwd= and no dialog is
+    # needed. Only a Zoom link is rewritten — the parser's bare-digit fallback would turn a Demio `/ref/123456789`
+    # hash into a Zoom meeting — and a URL it cannot parse is left exactly as given.
     room = invite.parse(url)
-    join_url = room.url or url
-    effective_passcode = passcode or room.passcode
+    join_url = url.strip()
+    if room.url and platforms.for_url(room.url) is platforms.ZOOM:
+        join_url = room.url
     if join_url != url.strip():
         log.info("using join link %s (from the pasted invitation)", join_url)
 
-    # A stale .sentinel makes OBS open a "Crash Detected / safe mode" modal that blocks the WebSocket server.
-    clear_crash_flag()
-    log.info("launching Zoom: %s", join_url)
     try:
-        launch_meeting(join_url, mode=launch_mode, passcode=effective_passcode)
-    except (OSError, RuntimeError) as exc:
-        log.error("could not launch Zoom: %s", exc)
+        target_platform = platforms.resolve(platform, join_url)
+    except ValueError as exc:
+        log.error("%s", exc)
+        return SessionResult(1)
+    if target_platform is None:
+        log.error(
+            "cannot tell which platform %r is; pass --platform zoom|demio|meet", join_url
+        )
+        return SessionResult(1)
+    is_browser = target_platform.kind == platforms.BROWSER
+    effective_passcode = (passcode or room.passcode) if not is_browser else None
+    if not is_browser and to_zoommtg(join_url) is None:
+        # A zoom.us page the client cannot join: a webinar/meeting registration form, a recording link, the
+        # account portal. Opening a browser tab and then polling for a Zoom window would sit through the whole
+        # join timeout and could latch onto an unrelated Zoom window.
+        log.error(
+            "%r is a Zoom page, not a join link (webinar registration?); use the join link Zoom sends after "
+            "registering, or paste the direct /j/ link",
+            join_url,
+        )
         return SessionResult(1)
 
+    # A stale .sentinel makes OBS open a "Crash Detected / safe mode" modal that blocks the WebSocket server.
+    clear_crash_flag()
+    session: browser.BrowserSession | None = None
+    profile: Path | None = None
+    obs_exe_name = target_platform.obs_exe
+    if is_browser:
+        found = browser.find_browser(browser_exe)
+        if found is None:
+            log.error(
+                "no Chrome or Edge found for %s; install one or pass --browser <path to chrome.exe>",
+                target_platform.label,
+            )
+            return SessionResult(1)
+        profile = browser.profile_dir(target_platform.id)
+        obs_exe_name = found.exe.name
+        log.info("opening %s in %s (profile %s)", join_url, found.exe.name, profile)
+        try:
+            session = browser.launch(found, join_url, profile)
+        except OSError as exc:
+            log.error("could not open the browser: %s", exc)
+            return SessionResult(1)
+    else:
+        log.info("launching Zoom: %s", join_url)
+        try:
+            launch_meeting(join_url, mode=launch_mode, passcode=effective_passcode)
+        except (OSError, RuntimeError) as exc:
+            log.error("could not launch Zoom: %s", exc)
+            return SessionResult(1)
+
     shots_dir = output_path / "_shots" / session_started.strftime("%Y%m%d-%H%M%S")
-    chat_log = chat.ChatLog(output_path / f"{session_started:%Y%m%d-%H%M%S}_chat.txt")
+    # A registration wall is negotiated only for a browser page, and only with an identity the person configured:
+    # no name/email means the wall raises needs_attention instead of submitting a half-empty form.
+    identity = forms.identity(registration_name, email) if is_browser else None
 
     def on_alert(alert) -> None:
         log.error(
-            "needs_attention: unhandled Zoom dialog %s %r (shot: %s)",
+            "needs_attention: unhandled %s dialog %s %r (shot: %s)",
+            target_platform.label,
             alert.cls,
             alert.title,
             alert.screenshot or "none",
@@ -662,95 +775,131 @@ def _record_session(
             ),
         )
 
-    rules = dialogs.load_rules()
-    if not steal_meeting:
-        rules = rules.without("leave-and-join")
-        log.info("--no-steal-meeting: leaving a meeting Zoom is already in will raise needs_attention")
-
-    watcher = DialogWatcher(
-        rules=rules,
-        dry_run=not auto_accept,
-        shots_dir=shots_dir,
-        email=email or zoom_account.discover(),
-        on_alert=on_alert,
-        chat_config=chat.load_config(),
-        chat_log=chat_log,
-    )
-    watcher.start()
-
+    # A browser is already on the desktop at this point: failing to build or start the watcher must close it
+    # rather than leave a page open (rule 9 in AGENTS.md) — the two finally blocks below only cover later exits.
     try:
-        window = find_meeting_window(
-            timeout=join_timeout,
-            extra_classes=window_classes,
-            title_pattern=title_pattern,
+        chat_log = (
+            chat.ChatLog(output_path / f"{session_started:%Y%m%d-%H%M%S}_chat.txt")
+            if target_platform.chat
+            else None
         )
-    except WindowNotFound as exc:
-        log.error("%s", exc)
-        return SessionResult(EXIT_NO_WINDOW)
+        rules = dialogs.load_rules()
+        if not steal_meeting:
+            rules = rules.without("leave-and-join")
+            log.info(
+                "--no-steal-meeting: leaving a meeting Zoom is already in will raise needs_attention"
+            )
+        scan_windows = (lambda _name: _browser_windows(profile)) if profile else iter_windows
+        watcher = DialogWatcher(
+            rules=rules,
+            dry_run=not auto_accept,
+            # Only a browser needs a fixed scope: Zoom's windows carry their role in the window class.
+            scope=target_platform.scope if is_browser else None,
+            shots_dir=shots_dir,
+            email=(email or zoom_account.discover()) if target_platform.email_prompt else None,
+            on_alert=on_alert,
+            windows=scan_windows,
+            chat_config=chat.load_config() if target_platform.chat else None,
+            chat_log=chat_log,
+            registration=forms.load_config() if is_browser else None,
+            identity=identity,
+        )
+        watcher.start()
+    except BaseException:
+        _close_browser(session)
+        raise
 
+    # Every failure between here and the recording loop returns early. The finally is the only watcher stop on
+    # those paths; without it a join timeout left a daemon thread clicking Zoom for hours (2026-12-08).
+    entered_recording_phase = False
     try:
-        maximize(window.hwnd)
-    except OSError as exc:
-        log.warning("could not maximise the Zoom window: %s", exc)
-    else:
-        log.info("Zoom window hwnd=%#x is maximised", window.hwnd)
-
-    if join_delay > 0:
-        log.info("waiting %.0fs for Zoom to settle before recording", join_delay)
         try:
-            time.sleep(join_delay)
-        except KeyboardInterrupt:
-            console.print("[yellow]cancelled before the recording started[/]")
-            return SessionResult(EXIT_OK, interrupted=True)
+            window = find_meeting_window(
+                timeout=join_timeout,
+                platform=target_platform,
+                profile_dir=profile,
+                extra_classes=window_classes,
+                title_pattern=title_pattern,
+            )
+        except WindowNotFound as exc:
+            log.error("%s", exc)
+            return SessionResult(EXIT_NO_WINDOW)
 
-    controller = ObsController(config)
-    try:
-        controller.connect()
-    except ObsError as exc:
-        log.warning("%s", exc)
-        if is_obs_running():
-            # The process exists but the server is not listening *yet* — Windows is slow to start OBS, and a
-            # scheduled run often begins seconds after login. Give it the same grace as a launch we do ourselves.
-            log.info("OBS is running but not listening yet; waiting up to %.0fs for its WebSocket", 45.0)
-            try:
-                wait_for_websocket(controller)
-            except ObsError:
-                controller.close()
-                log.error(
-                    "OBS is running but its WebSocket server never came up; enable "
-                    "Tools > WebSocket Server Settings (port 4455) and pass --obs-password "
-                    "when authentication is on"
-                )
-                return SessionResult(EXIT_OBS)
-            log.info("OBS is reachable now; continuing")
+        try:
+            maximize(window.hwnd)
+        except OSError as exc:
+            log.warning("could not maximise the %s window: %s", target_platform.label, exc)
         else:
-            exe = find_obs_exe(obs_exe)
-            if exe is None:
-                controller.close()
-                log.error("OBS is not running and obs64.exe could not be found; pass --obs-exe")
-                return SessionResult(EXIT_OBS)
-            log.info("OBS is not running; launching %s", exe)
-            launch_obs(exe, start_recording=False)
+            log.info("%s window hwnd=%#x is maximised", target_platform.label, window.hwnd)
+        if profile is not None:
+            # A first-run/sync flyout is a top-level window that steals the foreground from a form field.
+            strays = close_extra_profile_windows(profile, window.hwnd)
+            if strays:
+                log.info("closed %d stray browser window(s) in the recording profile", strays)
+
+        if join_delay > 0:
+            log.info("waiting %.0fs for %s to settle before recording", join_delay, target_platform.label)
             try:
-                wait_for_websocket(controller)
-            except ObsError as late:
-                controller.close()
-                log.error("%s; OBS was launched but is not recording", late)
-                return SessionResult(EXIT_OBS)
+                time.sleep(join_delay)
+            except KeyboardInterrupt:
+                console.print("[yellow]cancelled before the recording started[/]")
+                return SessionResult(EXIT_OK, interrupted=True)
 
-    recording_format = controller.recording_format()
-    if recording_format and recording_format.lower() in {"mp4", "mov"}:
-        log.warning(
-            "OBS is recording to %s; a crash or forced kill can leave the file "
-            "unplayable — set OBS's recording format to mkv",
-            recording_format,
-        )
+        controller = ObsController(config)
+        try:
+            controller.connect()
+        except ObsError as exc:
+            log.warning("%s", exc)
+            if is_obs_running():
+                # The process exists but the server is not listening *yet* — Windows is slow to start OBS, and a
+                # scheduled run often begins seconds after login. Give it the same grace as a launch we do ourselves.
+                log.info("OBS is running but not listening yet; waiting up to %.0fs for its WebSocket", 45.0)
+                try:
+                    wait_for_websocket(controller)
+                except ObsError:
+                    controller.close()
+                    log.error(
+                        "OBS is running but its WebSocket server never came up; enable "
+                        "Tools > WebSocket Server Settings (port 4455) and pass --obs-password "
+                        "when authentication is on"
+                    )
+                    return SessionResult(EXIT_OBS)
+                log.info("OBS is reachable now; continuing")
+            else:
+                exe = find_obs_exe(obs_exe)
+                if exe is None:
+                    controller.close()
+                    log.error("OBS is not running and obs64.exe could not be found; pass --obs-exe")
+                    return SessionResult(EXIT_OBS)
+                log.info("OBS is not running; launching %s", exe)
+                launch_obs(exe, start_recording=False)
+                try:
+                    wait_for_websocket(controller)
+                except ObsError as late:
+                    controller.close()
+                    log.error("%s; OBS was launched but is not recording", late)
+                    return SessionResult(EXIT_OBS)
 
-    recording_started = False
-    keep_recording = False
-    saved_path: str | None = None
-    interrupted = False
-    exit_code = EXIT_OK
+        recording_format = controller.recording_format()
+        if recording_format and recording_format.lower() in {"mp4", "mov"}:
+            log.warning(
+                "OBS is recording to %s; a crash or forced kill can leave the file "
+                "unplayable — set OBS's recording format to mkv",
+                recording_format,
+            )
+
+        recording_started = False
+        keep_recording = False
+        saved_path: str | None = None
+        interrupted = False
+        exit_code = EXIT_OK
+        entered_recording_phase = True
+    finally:
+        if not entered_recording_phase:
+            watcher.stop()
+            log.info("dialog watcher: %s", watcher.summary())
+            _close_browser(session)
+
     try:
         if controller.is_recording():
             log.error("OBS is already recording; refusing to take over an existing recording")
@@ -762,8 +911,21 @@ def _record_session(
         controller.ensure_recording_format("mkv")
         if quality in QUALITY_SIZES:
             controller.set_video_size(*QUALITY_SIZES[quality])
+        scene_names = scene.names(target_platform)
+
+        def prepare_scene(meeting_window: WindowInfo) -> None:
+            scene.prepare(
+                controller.call,
+                meeting_window,
+                exe=obs_exe_name,
+                scene=scene_names["scene"],
+                window_source=scene_names["window_source"],
+                audio_source=scene_names["audio_source"],
+                mic=mic,
+            )
+
         try:
-            scene.prepare(controller.call, window, mic=mic)
+            prepare_scene(window)
         except Exception as exc:  # noqa: BLE001 - never block a recording on scene setup
             log.warning(
                 "could not configure the OBS scene (%s); recording whatever OBS has selected", exc
@@ -793,10 +955,10 @@ def _record_session(
                 new_window.cls,
                 new_window.title,
             )
-            scene.prepare(controller.call, new_window, mic=mic)
+            prepare_scene(new_window)
 
         def capture_luma() -> int | None:
-            return scene.source_luma(controller.call)
+            return scene.source_luma(controller.call, scene_names["window_source"])
 
         def report_black(detail: str) -> None:
             log.error("needs_attention: %s", detail)
@@ -820,6 +982,8 @@ def _record_session(
 
             def live_window() -> WindowInfo | None:
                 return current_meeting_window(
+                    platform=target_platform,
+                    profile_dir=profile,
                     extra_classes=window_classes,
                     title_pattern=title_pattern,
                     allow_hidden=True,
@@ -837,7 +1001,7 @@ def _record_session(
                 )
                 time.sleep(0.4)
                 target = live_window() or target
-            scene.prepare(controller.call, target, mic=mic)
+            prepare_scene(target)
 
         def monitor_once() -> int:
             return _monitor(
@@ -847,6 +1011,8 @@ def _record_session(
                 should_stop,
                 window_classes,
                 title_pattern,
+                platform=target_platform,
+                profile_dir=profile,
                 on_window_change=repoint,
                 waiting_room_timeout=waiting_room_timeout,
                 output_path=output_path,
@@ -867,7 +1033,11 @@ def _record_session(
             """Relaunch OBS and restart the recording. Returns the new exit code, or ``None`` to stop trying."""
             nonlocal controller, part_index
             alive = current_meeting_window(
-                extra_classes=window_classes, title_pattern=title_pattern, allow_hidden=True
+                platform=target_platform,
+                profile_dir=profile,
+                extra_classes=window_classes,
+                title_pattern=title_pattern,
+                allow_hidden=True,
             )
             if alive is None:
                 log.error("OBS stopped and the meeting window is gone; nothing left to record")
@@ -931,7 +1101,7 @@ def _record_session(
                 if not controller.ensure_record_dir(output_path):
                     log.warning("OBS keeps its configured recording directory")
                 controller.ensure_recording_format("mkv")
-                scene.prepare(controller.call, alive, mic=mic)
+                prepare_scene(alive)
                 controller.start_record()
             except (ObsError, scene.SceneError) as exc:
                 log.error("could not restart the recording after the OBS crash: %s", exc)
@@ -1024,13 +1194,14 @@ def _record_session(
             # A crash before OBS flushed a frame leaves a 0-byte file; never leave it behind.
             _sweep_empty_recordings(output_path, session_started)
         controller.close()
+        _close_browser(session)
 
     return SessionResult(
         exit_code,
         saved_path,
         interrupted,
         shots_dir,
-        chat_log.path if chat_log.written else None,
+        chat_log.path if chat_log is not None and chat_log.written else None,
     )
 
 
@@ -1056,7 +1227,7 @@ def _write_report(
     if Path(shots_dir).is_dir():
         shots = sorted(path for path in Path(shots_dir).iterdir() if path.is_file())
     try:
-        directory = Path(schedule_path).expanduser().resolve().with_name("logs") / "reports"
+        directory = run_reports_dir(schedule_path)
         directory.mkdir(parents=True, exist_ok=True)
         stamp = str(record["ts"]).replace(":", "").replace("-", "")
         target = directory / f"{stamp}-{record.get('entry') or 'manual'}.html"
@@ -1126,6 +1297,16 @@ def _session_options(func):
             default="zoommtg",
             show_default=True,
             help="zoommtg: hand the protocol link to the desktop client; https: browser.",
+        ),
+        click.option(
+            "--browser",
+            "browser_exe",
+            default=None,
+            type=click.Path(dir_okay=False),
+            help=(
+                "chrome.exe/msedge.exe for browser platforms (Demio, Google Meet); found automatically when "
+                "omitted."
+            ),
         ),
         click.option(
             "--join-timeout",
@@ -1247,8 +1428,16 @@ def _session_options(func):
 
 
 @cli.command()
-@click.option("--url", required=True, help="Zoom join link (https://.../j/... or zoommtg://...).")
+@click.option("--url", required=True, help="Zoom join link, Demio link or Google Meet link.")
 @click.option("--start", "start_at", required=True, metavar="'YYYY-MM-DD HH:MM'")
+@click.option(
+    "--platform",
+    "platform",
+    type=click.Choice([platforms.AUTO, *platforms.CHOICES]),
+    default=platforms.AUTO,
+    show_default=True,
+    help="Conferencing platform; auto reads it from the link.",
+)
 @click.option(
     "--output-dir",
     default=DEFAULT_OUTPUT,
@@ -1273,6 +1462,13 @@ def _session_options(func):
     help="Zoom prejoin email; defaults to the schedule setting, then the built-in one.",
 )
 @click.option(
+    "--name",
+    "name",
+    default=None,
+    metavar="'First Last'",
+    help="Full name typed into a registration wall (Demio, Google Meet pages).",
+)
+@click.option(
     "--mic/--no-mic",
     default=False,
     show_default=True,
@@ -1286,6 +1482,8 @@ def record(
     obs_password: str | None,
     obs_exe: str | None,
     launch_mode: str,
+    browser_exe: str | None,
+    platform: str,
     join_timeout: float,
     join_delay: float,
     max_duration: float,
@@ -1302,6 +1500,7 @@ def record(
     window_title: str | None,
     passcode: str | None,
     email: str | None,
+    name: str | None,
     auto_accept: bool,
     auto_accept_seconds: float,
     log_file: str | None,
@@ -1326,9 +1525,28 @@ def record(
     config = ObsConfig(port=obs_port, password=_obs_password(obs_password), record_dir=output_path)
 
     if dry_run:
-        zoom_target = to_zoommtg(url) if launch_mode == "zoommtg" else None
+        try:
+            target_platform = platforms.resolve(platform, url)
+        except ValueError as exc:
+            _fail(1, str(exc))
+        if target_platform is None:
+            _fail(1, f"cannot tell which platform {url!r} is; pass --platform")
+        zoom_target = (
+            to_zoommtg(url)
+            if launch_mode == "zoommtg" and target_platform.id == platforms.ZOOM.id
+            else None
+        )
         raise click.exceptions.Exit(
-            _preflight(url, zoom_target, target, output_path, config, obs_exe)
+            _preflight(
+                url,
+                zoom_target,
+                target,
+                output_path,
+                config,
+                obs_exe,
+                platform=target_platform,
+                browser_exe=browser_exe,
+            )
         )
 
     remaining = seconds_until(target)
@@ -1369,6 +1587,9 @@ def record(
         steal_meeting=steal_meeting,
         quality=quality,
         mic=mic,
+        platform=platform,
+        browser_exe=browser_exe,
+        registration_name=name,
     )
     _log_session(
         DEFAULT_SCHEDULE,
@@ -1393,7 +1614,15 @@ def record(
 
 @cli.command("add")
 @click.argument("spec", required=False)
-@click.option("--url", default=None, help="Zoom join link (alternative to SPEC).")
+@click.option(
+    "--platform",
+    "platform",
+    type=click.Choice([platforms.AUTO, *platforms.CHOICES]),
+    default=platforms.AUTO,
+    show_default=True,
+    help="Conferencing platform; auto reads it from the link.",
+)
+@click.option("--url", default=None, help="Join link (alternative to SPEC).")
 @click.option(
     "--start",
     "start_at",
@@ -1413,6 +1642,12 @@ def record(
     default=None,
     metavar="you@example.com",
     help="Zoom prejoin email for this meeting (defaults to the schedule setting).",
+)
+@click.option(
+    "--name",
+    default=None,
+    metavar="'First Last'",
+    help="Full name for registration walls (defaults to the schedule setting).",
 )
 @click.option(
     "--repeat",
@@ -1454,11 +1689,13 @@ def add_meeting(
     output_dir: str | None,
     note: str,
     email: str | None,
+    name: str | None,
     repeat: str,
     tz_name: str | None,
     rrule: str | None,
     schedule_path: str,
     mic: bool,
+    platform: str,
 ) -> None:
     """Add a meeting: `add "11/9/26 10am https://zoom.us/j/123"`.
 
@@ -1503,20 +1740,25 @@ def add_meeting(
             output_dir=output_dir,
             note=note,
             email=email,
+            name=name,
             repeat=None if repeat == "none" else repeat,
             rrule=rrule,
             tz=tz_name,
             mic=mic,
+            platform=platform,
         )
     except (ScheduleError, StoreError) as exc:
         raise click.ClickException(str(exc)) from exc
 
-    if to_zoommtg(url) is None:
+    label = platforms.BY_ID[entry.platform].label if entry.platform else "unrecognised"
+    if entry.platform is None:
         console.print(
-            "[yellow]warning:[/] link is not a recognisable Zoom join link; "
-            "the browser fallback will be used"
+            "[yellow]warning:[/] link is not a recognised Zoom, Demio or Google Meet link; "
+            "pass --platform and the runner will try the browser"
         )
-    console.print(f"[green]added[/] [cyan]{entry.id}[/]  {entry.start}  {entry.url}")
+    console.print(
+        f"[green]added[/] [cyan]{entry.id}[/]  {entry.start}  {entry.url}  ({label})"
+    )
 
 
 @cli.command("list")
@@ -1547,12 +1789,14 @@ def list_meetings(show_all: bool, as_json: bool, schedule_path: str) -> None:
         return
 
     table = Table(show_header=True, header_style="bold")
-    for column in ("id", "start", "status", "url", "note", "exit", "file"):
+    for column in ("id", "start", "platform", "status", "url", "note", "exit", "file"):
         table.add_column(column)
     for entry in entries:
+        platform = platforms.BY_ID.get(entry.platform or "")
         table.add_row(
             entry.id,
             entry.start,
+            platform.label if platform else "",
             entry.status,
             entry.url,
             entry.note,
@@ -1593,13 +1837,26 @@ def remove_meeting(entry_id: str, schedule_path: str) -> None:
     type=click.Path(dir_okay=False),
 )
 @click.option("--start", "start_at", default=None, help="New local start, e.g. '2026-11-20 10:00'.")
-@click.option("--url", default=None, help="New Zoom link or pasted invitation.")
+@click.option(
+    "--platform",
+    "platform",
+    type=click.Choice([platforms.AUTO, *platforms.CHOICES]),
+    default=None,
+    help="Conferencing platform; auto re-detects it from the link.",
+)
+@click.option("--url", default=None, help="New join link or pasted Zoom invitation.")
 @click.option(
     "--note",
     "--title",
     "note",
     default=None,
     help="Meeting title used for the file name and notifications.",
+)
+@click.option(
+    "--name",
+    default=None,
+    metavar="'First Last'",
+    help="Full name typed into a registration wall (empty string clears it).",
 )
 @click.option("--output-dir", default=None, type=click.Path(file_okay=False), help="Absolute folder for this meeting.")
 @click.option("--rrule", default=None, help="RFC 5545 rule, e.g. 'FREQ=WEEKLY;INTERVAL=2;BYDAY=WE'.")
@@ -1615,20 +1872,24 @@ def edit_meeting(
     start_at: str | None,
     url: str | None,
     note: str | None,
+    name: str | None,
     output_dir: str | None,
     rrule: str | None,
     tz_name: str | None,
     mic: bool | None,
+    platform: str | None,
 ) -> None:
     """Change one entry; only the flags you pass change. Same validation as the UI."""
     changes = {
         "start_at": start_at,
         "url": url,
         "note": note,
+        "name": name,
         "output_dir": output_dir,
         "rrule": rrule,
         "tz": tz_name,
         "mic": mic,
+        "platform": platform,
     }
     given = {key: value for key, value in changes.items() if value is not None}
     if not given:
@@ -1676,6 +1937,7 @@ def _record_entry(
     obs_password: str | None,
     obs_exe: str | None,
     launch_mode: str,
+    browser_exe: str | None,
     join_timeout: float,
     join_delay: float,
     max_duration: float,
@@ -1737,6 +1999,9 @@ def _record_entry(
         steal_meeting=steal_meeting,
         quality=quality,
         mic=entry.mic,
+        platform=entry.platform,
+        browser_exe=browser_exe,
+        registration_name=entry.name or schedule.setting("name"),
     )
     _log_session(
         schedule.path,
@@ -1842,6 +2107,7 @@ def run(
     obs_password: str | None,
     obs_exe: str | None,
     launch_mode: str,
+    browser_exe: str | None,
     join_timeout: float,
     join_delay: float,
     max_duration: float,
@@ -1963,6 +2229,7 @@ def run(
                 obs_password=obs_password,
                 obs_exe=obs_exe,
                 launch_mode=launch_mode,
+                browser_exe=browser_exe,
                 join_timeout=join_timeout,
                 join_delay=join_delay,
                 max_duration=max_duration,
@@ -2385,8 +2652,38 @@ def stop(schedule_path: str, wait: float) -> None:
 )
 @click.option("--limit", default=10, show_default=True, type=click.IntRange(1, 1000))
 @click.option("--json", "as_json", is_flag=True, help="Print one JSON object per line.")
-def runs(schedule_path: str, limit: int, as_json: bool) -> None:
+@click.option(
+    "--clear",
+    "clear_log",
+    is_flag=True,
+    help="Delete the run history (logs/runs.jsonl); the next session starts a new file.",
+)
+@click.option(
+    "--reports",
+    "clear_reports",
+    is_flag=True,
+    help="With --clear, also delete the per-run HTML reports in logs/reports/.",
+)
+def runs(schedule_path: str, limit: int, as_json: bool, clear_log: bool, clear_reports: bool) -> None:
     """Show recent session outcomes from logs/runs.jsonl (newest first)."""
+    if clear_reports and not clear_log:
+        raise click.UsageError("--reports only makes sense with --clear")
+    if clear_log:
+        removed = clear_runs(schedule_path)
+        console.print(f"[green]cleared[/] {removed} run record(s)")
+        if clear_reports:
+            deleted = 0
+            directory = run_reports_dir(schedule_path)
+            if directory.is_dir():
+                for report_file in directory.glob("*.html"):
+                    try:
+                        report_file.unlink()
+                    except OSError as exc:
+                        log.warning("could not delete %s: %s", report_file, exc)
+                        continue
+                    deleted += 1
+            console.print(f"[green]cleared[/] {deleted} report(s)")
+        return
     records = read_runs(schedule_path, limit=limit)
     if as_json:
         for record in records:
@@ -2756,6 +3053,32 @@ def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")[:40] or "window"
 
 
+def _registration_payload(step: object) -> dict | None:
+    """JSON shape of one registration decision, for `inspect` dumps."""
+    if isinstance(step, (forms.Fill, forms.Submit, forms.Open)):
+        click = step.click
+        payload: dict = {"action": type(step).__name__.lower()}
+        if isinstance(step, forms.Fill):
+            payload.update({"kind": step.kind, "value": step.value})
+        payload.update({"label": click.label, "frame_xy": [click.x, click.y]})
+        return payload
+    if isinstance(step, forms.Blocked):
+        return {"action": "blocked", "reason": step.reason}
+    return None
+
+
+def _registration_text(step: object) -> str:
+    if isinstance(step, forms.Fill):
+        return f"fill {step.kind} with {step.value!r} at {step.click.box.center}"
+    if isinstance(step, forms.Submit):
+        return f"submit {step.click.label!r} at {step.click.box.center}"
+    if isinstance(step, forms.Open):
+        return f"follow {step.click.label!r} at {step.click.box.center}"
+    if isinstance(step, forms.Blocked):
+        return f"blocked: {step.reason}"
+    return "none"
+
+
 @cli.command("verify")
 @click.argument("recording", type=click.Path(exists=True))
 @click.option(
@@ -2817,14 +3140,31 @@ def verify(recording: str, expected_minutes: float | None, as_json: bool) -> Non
 
 
 @cli.command("inspect")
-@click.option("--url", default=None, help="Join link; launches the Zoom client when given.")
+@click.option("--url", default=None, help="Join link; launches Zoom or the recording browser when given.")
 @click.option("--passcode", default=None, help="Meeting passcode if the link lacks ?pwd=.")
+@click.option("--email", default=None, metavar="you@example.com", help="Email used for a registration wall.")
+@click.option("--name", default=None, metavar="'First Last'", help="Full name used for a registration wall.")
+@click.option(
+    "--platform",
+    "platform",
+    type=click.Choice([platforms.AUTO, *platforms.CHOICES]),
+    default=platforms.AUTO,
+    show_default=True,
+    help="Conferencing platform; auto reads it from the link.",
+)
+@click.option(
+    "--browser",
+    "browser_exe",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="chrome.exe/msedge.exe for browser platforms.",
+)
 @click.option(
     "--process",
     "process_name",
     default="zoom.exe",
     show_default=True,
-    help="Executable whose windows are inspected.",
+    help="Executable whose windows are inspected (client platforms only).",
 )
 @click.option(
     "--seconds",
@@ -2846,104 +3186,169 @@ def verify(recording: str, expected_minutes: float | None, as_json: bool) -> Non
 def inspect(
     url: str | None,
     passcode: str | None,
+    email: str | None,
+    name: str | None,
+    platform: str,
+    browser_exe: str | None,
     process_name: str,
     seconds: float,
     out_dir: str,
     verbose: bool,
     log_file: str | None,
 ) -> None:
-    """Dump each Zoom window's frame, OCR words and click decision; no OBS needed."""
+    """Dump each meeting window's frame, OCR words and click decision; no OBS needed."""
     _setup_logging(verbose, log_file)
     if not is_windows():
         _fail(1, "window inspection requires Windows")
     if not ocr.available():
         log.warning("OCR unavailable: %s", ocr.unavailable_reason())
 
-    if url:
-        log.info("launching %s", url)
-        try:
-            launch_meeting(url, mode="zoommtg", passcode=passcode)
-        except (OSError, RuntimeError) as exc:
-            _fail(1, f"could not launch Zoom: {exc}")
+    try:
+        target_platform = platforms.resolve(platform, url) if url else None
+    except ValueError as exc:
+        _fail(1, str(exc))
+    if url and target_platform is None:
+        _fail(1, f"cannot tell which platform {url!r} is; pass --platform")
 
-    rules = dialogs.load_rules()
-    target = Path(out_dir) / datetime.now().strftime("%Y%m%d-%H%M%S")
-    target.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(seconds, 0.1)
-    seen: dict[int, str] = {}
-    dumps = 0
-
-    while time.monotonic() < deadline:
-        for window in iter_windows(process_name):
-            if not window.visible or not window.title.strip():
-                continue
-            if window.width < 40 or window.height < 40:
-                # The floating meeting toolbar reports 0x0; PrintWindow returns nothing for it.
-                continue
-            capture = win_capture.grab(window.hwnd)
-            if capture is None:
-                log.warning("hwnd=%#x %r could not be captured", window.hwnd, window.title)
-                continue
-            words = ocr.words(capture.image)
-            digest = dialogs.signature(words) or f"blank {capture.image.size}"
-            if seen.get(window.hwnd) == digest:
-                continue
-            seen[window.hwnd] = digest
-
-            scope = dialogs.scope_for_class(window.cls)
-            click = dialogs.pick(words, rules, scope=scope)
-            stem = f"{window.hwnd:08x}_{_slug(window.cls)}"
-            capture.image.save(target / f"{stem}.png")
-            record = {
-                "hwnd": window.hwnd,
-                "class": window.cls,
-                "title": window.title,
-                "scope": scope,
-                "capture_method": capture.method,
-                "origin": list(capture.origin),
-                "size": list(capture.image.size),
-                "signature": digest,
-                "text": ocr.text(capture.image),
-                "words": [
-                    {
-                        "text": word.text,
-                        "x": word.x,
-                        "y": word.y,
-                        "width": word.width,
-                        "height": word.height,
-                        "line": word.line,
-                    }
-                    for word in words
-                ],
-                "would_click": None
-                if click is None
-                else {
-                    "rule": click.rule,
-                    "label": click.label,
-                    "score": round(click.score, 3),
-                    "frame_xy": [click.x, click.y],
-                    "screen_xy": list(capture.to_screen(click.x, click.y)),
-                },
-            }
-            (target / f"{stem}.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
-            dumps += 1
-
-            if click is None:
-                console.print(f"[yellow]{window.cls}[/] {window.title!r}: no matching rule")
+    profile: Path | None = None
+    session: browser.BrowserSession | None = None
+    try:
+        if url and target_platform is not None:
+            if target_platform.kind == platforms.BROWSER:
+                found = browser.find_browser(browser_exe)
+                if found is None:
+                    _fail(1, "no Chrome or Edge found; install one or pass --browser <path>")
+                profile = browser.profile_dir(target_platform.id)
+                session = browser.launch(found, url, profile)
             else:
-                screen_xy = capture.to_screen(click.x, click.y)
-                console.print(
-                    f"[green]{window.cls}[/] {window.title!r}: would click {click.label!r} "
-                    f"at {screen_xy} (rule {click.rule}, score {click.score:.2f})"
-                )
-        time.sleep(0.7)
+                log.info("launching %s", url)
+                try:
+                    launch_meeting(url, mode="zoommtg", passcode=passcode)
+                except (OSError, RuntimeError) as exc:
+                    _fail(1, f"could not launch Zoom: {exc}")
 
-    console.print(f"[green]{dumps} window dump(s) -> {target}[/]")
+        rules = dialogs.load_rules()
+        target_dir = Path(out_dir) / datetime.now().strftime("%Y%m%d-%H%M%S")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + max(seconds, 0.1)
+        seen: dict[int, str] = {}
+        dumps = 0
+        scope_override = target_platform.scope if profile else None
+        registration = forms.load_config() if profile else None
+        registration_states: dict[int, forms.State] = {}
+        registration_identity = forms.identity(name, email)
+
+        def windows() -> list[WindowInfo]:
+            return _browser_windows(profile) if profile else iter_windows(process_name)
+
+        while time.monotonic() < deadline:
+            for window in windows():
+                if not window.visible or not window.title.strip():
+                    continue
+                if window.width < 40 or window.height < 40:
+                    # The floating meeting toolbar reports 0x0; PrintWindow returns nothing for it.
+                    continue
+                capture = win_capture.grab(window.hwnd)
+                if capture is None:
+                    log.warning("hwnd=%#x %r could not be captured", window.hwnd, window.title)
+                    continue
+                words = ocr.words(capture.image)
+                digest = dialogs.signature(words) or f"blank {capture.image.size}"
+                if seen.get(window.hwnd) == digest:
+                    continue
+                seen[window.hwnd] = digest
+
+                scope = scope_override or dialogs.scope_for_class(window.cls)
+                click = dialogs.pick(words, rules, scope=scope)
+                step = (
+                    forms.decide(
+                        words,
+                        registration,
+                        registration_identity,
+                        registration_states.setdefault(window.hwnd, forms.State()),
+                        deny=rules.deny,
+                    )
+                    if registration is not None and scope == "browser"
+                    else None
+                )
+                stem = f"{window.hwnd:08x}_{_slug(window.cls)}"
+                capture.image.save(target_dir / f"{stem}.png")
+                record = {
+                    "hwnd": window.hwnd,
+                    "class": window.cls,
+                    "title": window.title,
+                    "scope": scope,
+                    "capture_method": capture.method,
+                    "origin": list(capture.origin),
+                    "size": list(capture.image.size),
+                    "signature": digest,
+                    "text": ocr.text(capture.image),
+                    "words": [
+                        {
+                            "text": word.text,
+                            "x": word.x,
+                            "y": word.y,
+                            "width": word.width,
+                            "height": word.height,
+                            "line": word.line,
+                        }
+                        for word in words
+                    ],
+                    "registration": _registration_payload(step),
+                    "would_click": None
+                    if click is None
+                    else {
+                        "rule": click.rule,
+                        "label": click.label,
+                        "score": round(click.score, 3),
+                        "frame_xy": [click.x, click.y],
+                        "screen_xy": list(capture.to_screen(click.x, click.y)),
+                    },
+                }
+                (target_dir / f"{stem}.json").write_text(
+                    json.dumps(record, indent=2), encoding="utf-8"
+                )
+                dumps += 1
+
+                if click is None:
+                    console.print(f"[yellow]{window.cls}[/] {window.title!r}: no matching rule")
+                    if step is not None:
+                        console.print(f"    registration: {_registration_text(step)}")
+                else:
+                    screen_xy = capture.to_screen(click.x, click.y)
+                    console.print(
+                        f"[green]{window.cls}[/] {window.title!r}: would click {click.label!r} "
+                        f"at {screen_xy} (rule {click.rule}, score {click.score:.2f})"
+                    )
+            time.sleep(0.7)
+
+        console.print(f"[green]{dumps} window dump(s) -> {target_dir}[/]")
+    finally:
+        _close_browser(session)
 
 
 @cli.command("probe")
-@click.option("--url", required=True, help="Zoom join link to test.")
+@click.option("--url", required=True, help="Join link to test (Zoom, Demio or Google Meet).")
 @click.option("--passcode", default=None, help="Meeting passcode if the link lacks ?pwd=.")
+@click.option("--email", default=None, metavar="you@example.com", help="Email typed into a registration wall.")
+@click.option(
+    "--name", default=None, metavar="'First Last'", help="Full name typed into a registration wall."
+)
+@click.option(
+    "--platform",
+    "platform",
+    type=click.Choice([platforms.AUTO, *platforms.CHOICES]),
+    default=platforms.AUTO,
+    show_default=True,
+    help="Conferencing platform; auto reads it from the link.",
+)
+@click.option(
+    "--browser",
+    "browser_exe",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="chrome.exe/msedge.exe for browser platforms.",
+)
 @click.option(
     "--launch-mode",
     type=click.Choice(["zoommtg", "https"]),
@@ -2952,65 +3357,108 @@ def inspect(
 )
 @click.option("--join-timeout", default=120.0, show_default=True, type=click.FloatRange(min=1.0))
 @click.option("--observe", default=10.0, show_default=True, type=click.FloatRange(min=0.0))
-@click.option("--auto-accept", is_flag=True, help="Press Enter on blocking Zoom prompts.")
+@click.option("--auto-accept", is_flag=True, help="Read dialogs/pages and click the located labels.")
 @click.option("--leave", is_flag=True, help="Close the meeting window when done.")
+@click.option("-v", "--verbose", is_flag=True, help="Debug logging.")
 def probe(
     url: str,
     passcode: str | None,
+    email: str | None,
+    name: str | None,
+    platform: str,
+    browser_exe: str | None,
     launch_mode: str,
     join_timeout: float,
     observe: float,
     auto_accept: bool,
     leave: bool,
+    verbose: bool,
 ) -> None:
-    """Join a link, dump every Zoom window/prompt, then exit (no OBS needed)."""
+    """Join a link, dump every window/prompt, then exit (no OBS needed).
+
+    A browser platform is opened in its own profile and closed again when the probe ends — the session owns that
+    window, so it never outlives the command.
+    """
+    _setup_logging(verbose, None)
     if not is_windows():
-        _fail(1, "Zoom window probing requires Windows")
-
-    log.info("launching %s", url)
-    try:
-        launch_meeting(url, mode=launch_mode, passcode=passcode)
-    except (OSError, RuntimeError) as exc:
-        _fail(1, f"could not launch Zoom: {exc}")
+        _fail(1, "window probing requires Windows")
 
     try:
-        window = find_meeting_window(timeout=join_timeout)
-    except WindowNotFound as exc:
-        _fail(EXIT_NO_WINDOW, str(exc))
+        target_platform = platforms.resolve(platform, url)
+    except ValueError as exc:
+        _fail(1, str(exc))
+    if target_platform is None:
+        _fail(1, f"cannot tell which platform {url!r} is; pass --platform")
 
-    log.info(
-        "meeting window hwnd=%#x class=%r title=%r",
-        window.hwnd,
-        window.cls,
-        window.title,
-    )
-    watcher = DialogWatcher(
-        dry_run=not auto_accept,
-        shots_dir=Path("./shots") / datetime.now().strftime("%Y%m%d-%H%M%S"),
-        email=zoom_account.discover(),
-    )
-    watcher.start()
-    deadline = time.monotonic() + observe
-    while time.monotonic() < deadline:
-        for candidate in iter_windows():
-            if candidate.visible and candidate.title.strip():
-                log.info(
-                    "zoom hwnd=%#x class=%r title=%r area=%d",
-                    candidate.hwnd,
-                    candidate.cls,
-                    candidate.title,
-                    candidate.area,
-                )
-        time.sleep(1.0)
+    is_browser = target_platform.kind == platforms.BROWSER
+    profile: Path | None = None
+    session: browser.BrowserSession | None = None
+    try:
+        if is_browser:
+            found = browser.find_browser(browser_exe)
+            if found is None:
+                _fail(1, "no Chrome or Edge found; install one or pass --browser <path>")
+            profile = browser.profile_dir(target_platform.id)
+            session = browser.launch(found, url, profile)
+        else:
+            log.info("launching %s", url)
+            try:
+                launch_meeting(url, mode=launch_mode, passcode=passcode)
+            except (OSError, RuntimeError) as exc:
+                _fail(1, f"could not launch Zoom: {exc}")
 
-    watcher.stop()
-    log.info("dialog watcher: %s", watcher.summary())
+        try:
+            window = find_meeting_window(
+                timeout=join_timeout, platform=target_platform, profile_dir=profile
+            )
+        except WindowNotFound as exc:
+            _fail(EXIT_NO_WINDOW, str(exc))
 
-    if leave:
-        close_window(window.hwnd)
-        console.print("[green]probe done; meeting window closed[/]")
-    else:
-        console.print("[green]probe done[/]")
+        log.info(
+            "%s window hwnd=%#x class=%r title=%r",
+            target_platform.label,
+            window.hwnd,
+            window.cls,
+            window.title,
+        )
+        if profile is not None:
+            strays = close_extra_profile_windows(profile, window.hwnd)
+            if strays:
+                log.info("closed %d stray browser window(s) in the recording profile", strays)
+        watcher = DialogWatcher(
+            dry_run=not auto_accept,
+            scope=target_platform.scope if is_browser else None,
+            shots_dir=Path("./shots") / datetime.now().strftime("%Y%m%d-%H%M%S"),
+            email=(email or zoom_account.discover()) if target_platform.email_prompt else None,
+            windows=(lambda _name: _browser_windows(profile)) if profile else iter_windows,
+            registration=forms.load_config() if is_browser else None,
+            identity=forms.identity(name, email) if is_browser else None,
+        )
+        watcher.start()
+        deadline = time.monotonic() + observe
+        while time.monotonic() < deadline:
+            for candidate in watcher.windows(""):
+                if candidate.visible and candidate.title.strip():
+                    log.info(
+                        "%s hwnd=%#x class=%r title=%r area=%d",
+                        target_platform.label,
+                        candidate.hwnd,
+                        candidate.cls,
+                        candidate.title,
+                        candidate.area,
+                    )
+            time.sleep(1.0)
+
+        watcher.stop()
+        log.info("dialog watcher: %s", watcher.summary())
+
+        if leave:
+            close_window(window.hwnd)
+            console.print("[green]probe done; meeting window closed[/]")
+        else:
+            console.print("[green]probe done[/]")
+    finally:
+        _close_browser(session)
 
 
 @cli.command("gui")

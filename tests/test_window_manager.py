@@ -1,10 +1,13 @@
 import re
 import unittest
+
+import platforms
 from window_manager import (
     WindowInfo,
     desktop_locked,
     display_awake,
     keep_display_awake,
+    select_browser_window,
     select_meeting_window,
     to_zoommtg,
 )
@@ -126,3 +129,34 @@ class SessionStateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BrowserWindowTests(unittest.TestCase):
+    """A browser platform is selected by profile, so the selector only needs the largest titled Chromium frame."""
+
+    def test_the_titled_visible_browser_frame_wins(self):
+        hidden = WindowInfo(21, 30, "Join | Demio", "Chrome_WidgetWin_1", False, 1920, 1080)
+        small = WindowInfo(22, 30, "New Tab", "Chrome_WidgetWin_0", True, 400, 300)
+        page = WindowInfo(23, 30, "Join | Demio", "Chrome_WidgetWin_1", True, 1280, 720)
+        meeting = WindowInfo(24, 30, "Weekly sync", "ZPContentViewWndClass", True, 1600, 900)
+        match = select_browser_window([hidden, small, page, meeting])
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.hwnd, page.hwnd)
+
+    def test_a_hidden_browser_window_is_used_only_when_allowed(self):
+        hidden = WindowInfo(21, 30, "Join | Demio", "Chrome_WidgetWin_1", False, 1280, 720)
+        self.assertIsNone(select_browser_window([hidden]))
+        self.assertEqual(select_browser_window([hidden], allow_hidden=True), hidden)
+
+    def test_untitled_browser_helper_windows_are_ignored(self):
+        helper = WindowInfo(25, 30, "", "Chrome_WidgetWin_1", True, 400, 300)
+        self.assertIsNone(select_browser_window([helper]))
+
+    def test_select_meeting_window_dispatches_for_a_browser_platform(self):
+        page = WindowInfo(23, 30, "Demio", "Chrome_WidgetWin_1", True, 1280, 720)
+        zoom_frame = WindowInfo(24, 30, "Weekly sync", "ZPContentViewWndClass", True, 1600, 900)
+        match = select_meeting_window([page, zoom_frame], platform=platforms.DEMIO)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.hwnd, page.hwnd)

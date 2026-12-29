@@ -10,9 +10,12 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import chat
 import dialogs
+import forms
+import watcher as watcher_module
 from ocr import Word
 from watcher import DialogWatcher
 from window_manager import WindowInfo
@@ -41,6 +44,9 @@ class FakeDesktop:
         self.typed: list[str] = []
         self.windows = [window()]
         self.order: list[str] = []
+        self.focus_calls = 0
+        self.foreground_results: list[bool] = []
+        self.foreground_ok = True
 
     def grab(self, hwnd: int) -> Capture:
         return Capture(image=FRAME, origin=(100, 200), hwnd=hwnd, method="test")
@@ -50,8 +56,15 @@ class FakeDesktop:
         self.reads += 1
         return self.word_sets[index]
 
-    def focus(self, hwnd: int) -> None:
+    def focus(self, hwnd: int) -> bool:
         self.order.append("focus")
+        self.focus_calls += 1
+        return True
+
+    def is_foreground(self, hwnd: int) -> bool:
+        if self.foreground_results:
+            return self.foreground_results.pop(0)
+        return self.foreground_ok
 
     def click(self, x: int, y: int) -> None:
         self.order.append("click")
@@ -80,6 +93,7 @@ def make_watcher(desktop: FakeDesktop, rules=None, **kwargs) -> DialogWatcher:
         type_text=desktop.type_text,
         alive=desktop.alive,
         focus=desktop.focus,
+        foreground=desktop.is_foreground,
         windows=lambda _process: desktop.windows,
         sleep=lambda _s: None,
         **kwargs,
@@ -237,6 +251,42 @@ class ClickTests(unittest.TestCase):
             self.assertTrue(any("after" in f for f in files))
 
 
+class ForegroundTests(unittest.TestCase):
+    """A click is sent only after the window is proven to own the foreground."""
+
+    def test_the_raise_is_retried_before_a_click(self) -> None:
+        desktop = FakeDesktop([ACK, AFTER])
+        desktop.foreground_results = [False, True]
+        watcher = make_watcher(desktop)
+        self.assertEqual(watcher.poll_once(), 1)
+        self.assertEqual(desktop.focus_calls, 2)
+        self.assertEqual(desktop.clicks, [(220, 515)])
+
+    def test_no_click_when_the_window_never_becomes_foreground(self) -> None:
+        # 2026-12-08: the Join box was located exactly, but the click went to whatever covered the prejoin window.
+        # Sending it anyway only lets the verification read discover the miss after the event has gone elsewhere.
+        desktop = FakeDesktop([ACK, AFTER])
+        desktop.foreground_results = [False, False]
+        watcher = make_watcher(desktop)
+        self.assertEqual(watcher.poll_once(), 0)
+        self.assertEqual(desktop.focus_calls, 2)
+        self.assertEqual(desktop.clicks, [])
+        self.assertEqual(desktop.reads, 1, "no verification read when no click was sent")
+
+    def test_no_email_click_when_the_prompt_is_not_foreground(self) -> None:
+        prompt = [
+            word("Enter", 60, 40), word("your", 120, 40), word("email", 170, 40), word("and", 230, 40),
+            word("name", 270, 40), word("Your", 60, 120), word("email", 130, 120),
+        ]
+        desktop = FakeDesktop([prompt, prompt])
+        desktop.windows = [window(cls="zWaitingMeetingIDWndClass", title="Zoom Workplace")]
+        desktop.foreground_results = [False, False]
+        watcher = make_watcher(desktop, email="me@example.com")
+        watcher.poll_once()
+        self.assertEqual(desktop.clicks, [])
+        self.assertEqual(desktop.typed, [])
+
+
 class PrejoinEmailTests(unittest.TestCase):
     """The field must be cleared, and the address must land on the line that was clicked — exactly once."""
 
@@ -353,5 +403,119 @@ class ChatPanelTests(unittest.TestCase):
         self.assertTrue(watcher._chat_closed_warned, "the unreadable composer is logged, not clicked")
 
 
+PAGE = [word("Join", 600, 500), word("now", 700, 500)]
+PAGE_JOINED = [word("Waiting", 200, 80), word("for", 300, 80), word("the", 340, 80), word("host", 380, 80)]
+
+
+class BrowserScopeTests(unittest.TestCase):
+    """A browser platform scans a Chromium page with its own rules, and never with Zoom's."""
+
+    def page(self) -> WindowInfo:
+        return WindowInfo(
+            hwnd=0x5151, pid=99, title="Meet - abc-defg-hij",
+            cls="Chrome_WidgetWin_1", visible=True, width=1280, height=720,
+        )
+
+    def watcher(self, desktop: FakeDesktop) -> DialogWatcher:
+        desktop.windows = [self.page()]
+        return make_watcher(desktop, scope="browser", alert_after=0.0)
+
+    def test_join_now_is_clicked_and_verified(self) -> None:
+        desktop = FakeDesktop([PAGE, PAGE_JOINED])
+        watcher = self.watcher(desktop)
+        self.assertEqual(watcher.poll_once(), 1)
+        self.assertEqual([c.label.lower() for c in watcher.logbook.clicks], ["join now"])
+        self.assertEqual(watcher.stats.verified, 1)
+
+    def test_zoom_dialog_words_on_a_page_are_not_clicked(self) -> None:
+        page = [word("Continue", 200, 300), word("OK", 400, 300, 1)]
+        desktop = FakeDesktop([page])
+        watcher = self.watcher(desktop)
+        watcher.poll_once()
+        self.assertEqual(desktop.clicks, [], "Zoom's consent rule must not fire on a web page")
+
+    def test_a_page_with_no_control_raises_one_alert_instead_of_recording_silently(self) -> None:
+        login = [word("Sign", 200, 300), word("in", 280, 300), word("to", 340, 300), word("continue", 380, 300)]
+        desktop = FakeDesktop([login])
+        watcher = self.watcher(desktop)
+        capture = desktop.grab(self.page().hwnd)
+        window = self.page()
+        with patch.object(watcher_module, "BROWSER_ALERT_AFTER", 0.0):
+            watcher._alert_page(window, 1000.0, login, capture)
+            watcher._alert_page(window, 1001.0, login, capture)
+        self.assertEqual(len(watcher.alerts), 1, "one alert per window, not one per changing page")
+        self.assertEqual(watcher.stats.alerts, 1)
+        self.assertIn("sign in", watcher.alerts[0].text)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+REG_FORM = [word("Email", 100, 300, 0), word("Register", 500, 520, 1)]
+REG_FILLED = [word("ada@example.com", 100, 300, 0), word("Register", 500, 520, 1)]
+REG_DONE = [word("Join", 600, 500, 0), word("now", 700, 500, 0)]
+
+
+class RegistrationWallTests(unittest.TestCase):
+    """A browser page that asks for a name/email is filled, verified, and only then submitted."""
+
+    def page(self) -> WindowInfo:
+        return WindowInfo(
+            hwnd=0x6161, pid=98, title="Register | Demio",
+            cls="Chrome_WidgetWin_1", visible=True, width=1280, height=720,
+        )
+
+    def watcher(self, desktop: FakeDesktop, **kwargs) -> DialogWatcher:
+        desktop.windows = [self.page()]
+        options = dict(
+            scope="browser",
+            registration=forms.Registration(),
+            identity=forms.Identity(name="", email="ada@example.com"),
+        )
+        options.update(kwargs)
+        return make_watcher(desktop, **options)
+
+    def test_the_email_is_typed_then_register_is_clicked(self) -> None:
+        desktop = FakeDesktop([REG_FORM, REG_FILLED, REG_FILLED, REG_DONE])
+        watcher = self.watcher(desktop)
+        self.assertEqual(watcher.poll_once(), 1)   # fill the email
+        self.assertEqual(watcher.poll_once(), 1)   # the form now shows the value -> submit
+        self.assertEqual(desktop.typed, ["ada@example.com"])
+        self.assertEqual(len(desktop.clicks), 2)
+        field_x, _ = desktop.clicks[0]
+        submit_x, _ = desktop.clicks[1]
+        self.assertEqual(field_x, 100 + 60 + 100, "the email placeholder, plus the window origin")
+        self.assertEqual(submit_x, 500 + 60 + 100, "the Register button, not the field")
+        state = watcher._forms[self.page().hwnd]
+        self.assertTrue(state.submitted)
+
+    def test_a_field_that_never_takes_the_value_is_never_submitted(self) -> None:
+        desktop = FakeDesktop([REG_FORM] * 6)
+        watcher = self.watcher(desktop)
+        for _ in range(3):
+            watcher.poll_once()
+        self.assertEqual(len(desktop.clicks), 2, "two attempts at the field, and no submit")
+        self.assertNotIn(500 + 60 + 100, [x for x, _ in desktop.clicks])
+        self.assertEqual(len(watcher.alerts), 1)
+        self.assertIn("not submitting", watcher.alerts[0].text)
+
+    def test_a_zoom_dialog_is_never_treated_as_a_registration_form(self) -> None:
+        desktop = FakeDesktop([REG_FORM])
+        desktop.windows = [window(cls="zRichMsgBoxClass", title="Zoom")]
+        watcher = make_watcher(
+            desktop,
+            registration=forms.Registration(),
+            identity=forms.Identity(name="", email="ada@example.com"),
+        )
+        watcher.poll_once()
+        self.assertEqual(desktop.clicks, [])
+
+    def test_without_an_identity_the_wall_alerts_and_is_left_alone(self) -> None:
+        desktop = FakeDesktop([REG_FORM])
+        watcher = self.watcher(desktop, identity=None)
+        watcher.poll_once()
+        self.assertEqual(desktop.clicks, [])
+        self.assertEqual(desktop.typed, [])
+        self.assertEqual(len(watcher.alerts), 1)
+        self.assertIn("email", watcher.alerts[0].text)

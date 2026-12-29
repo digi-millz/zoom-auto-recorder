@@ -40,6 +40,7 @@
   h1 { font-size: 17px; margin: 0 8px 0 0; font-weight: 650; }
   h2 { font-size: 14px; margin: 0 0 12px; font-weight: 600; }
   main { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 18px;
+         align-items: start;
          padding: 18px 22px 30px; }
   @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
   .card { background: var(--surface); border: 1px solid var(--border);
@@ -220,8 +221,17 @@
         <button type="button" id="btn-invite">Read invite</button>
         <span class="hint" id="f-invite-info"></span>
       </div>
-      <label>Zoom link
-        <input type="text" id="f-url" placeholder="https://us06web.zoom.us/j/85091120436" required>
+      <label>Platform
+        <select id="f-platform">
+          <option value="">auto (from the link)</option>
+          <option value="zoom">Zoom</option>
+          <option value="demio">Demio</option>
+          <option value="meet">Google Meet</option>
+        </select>
+        <span class="field-error" id="err-platform"></span>
+      </label>
+      <label>Meeting link
+        <input type="text" id="f-url" placeholder="https://us06web.zoom.us/j/8509…, https://my.demio.com/ref/… or https://meet.google.com/abc-defg-hij" required>
         <span class="field-error" id="err-url"></span>
       </label>
       <label>Note <input type="text" id="f-note" placeholder="optional"></label>
@@ -298,7 +308,11 @@
         <input type="text" id="f-email" placeholder="default: set below" spellcheck="false">
         <span class="field-error" id="err-email"></span>
       </label>
-      <p class="hint">Only used if Zoom asks "Enter your email and name" before the meeting.</p>
+      <label>Registration name
+        <input type="text" id="f-name" placeholder="default: set below" spellcheck="false">
+      </label>
+      <p class="hint">The email answers Zoom's prejoin prompt; the name and email fill a registration wall
+        (Demio, Google Meet pages) — nothing is submitted until every field is verified.</p>
       <label class="checkline"><input type="checkbox" id="f-mic"> Also record my microphone
         (remote audio is recorded either way)</label>
       <div class="actions">
@@ -330,6 +344,7 @@
     <div class="entries-head">
       <h2>Recent runs</h2>
       <span class="hint" id="runs-path"></span>
+      <button type="button" id="btn-clear-runs" title="Delete logs/runs.jsonl">Clear</button>
     </div>
     <table class="runs-table">
       <caption class="sr-only">Recent recording runs</caption>
@@ -350,6 +365,9 @@
         </label>
         <label>Zoom email
           <input type="text" id="s-email" placeholder="you@example.com" spellcheck="false">
+        </label>
+        <label>Registration name
+          <input type="text" id="s-name" placeholder="First Last" spellcheck="false">
         </label>
       </div>
       <div class="row settings-row">
@@ -569,10 +587,14 @@ async function renderCalendar(force) {
   const first = new Date(view.getFullYear(), view.getMonth(), 1);
   const start = new Date(first);
   start.setDate(1 - first.getDay());
+  // Only the weeks the month actually needs (4-6). A fixed 42-cell grid left a whole muted week under most
+  // months — the empty row at the bottom of the calendar card.
+  const daysInMonth = new Date(view.getFullYear(), view.getMonth() + 1, 0).getDate();
+  const cells = Math.ceil((first.getDay() + daysInMonth) / 7) * 7;
 
-  // The 42-cell grid can straddle three months; every one of them has to be asked for.
+  // The grid can straddle three months; every one of them has to be asked for.
   const months = new Set();
-  for (let i = 0; i < 42; i++) {
+  for (let i = 0; i < cells; i++) {
     const day = new Date(start);
     day.setDate(start.getDate() + i);
     months.add(monthKey(day));
@@ -604,7 +626,7 @@ async function renderCalendar(force) {
   }
 
   const today = ymd(new Date());
-  for (let i = 0; i < 42; i++) {
+  for (let i = 0; i < cells; i++) {
     const day = new Date(start);
     day.setDate(start.getDate() + i);
     const key = ymd(day);
@@ -827,6 +849,10 @@ function renderPaths() {
   if (emailInput && document.activeElement !== emailInput && !emailInput.dataset.dirty) {
     emailInput.value = email;
   }
+  const nameInput = $("s-name");
+  if (nameInput && document.activeElement !== nameInput && !nameInput.dataset.dirty) {
+    nameInput.value = snapshot.default_name || "";
+  }
   const notifyInput = $("s-notify");
   if (notifyInput && document.activeElement !== notifyInput && !notifyInput.dataset.dirty) {
     notifyInput.value = webhook;
@@ -835,8 +861,12 @@ function renderPaths() {
   if (calendarInput && document.activeElement !== calendarInput && !calendarInput.dataset.dirty) {
     calendarInput.value = calendar;
   }
-  // The per-event field stays empty (it is an override); its placeholder shows what will be used.
+  // The per-event fields stay empty (they are overrides); their placeholders show what will be used.
   if ($("f-email")) $("f-email").placeholder = email ? `default: ${email}` : "used only if Zoom asks";
+  if ($("f-name")) {
+    const name = snapshot.default_name || "";
+    $("f-name").placeholder = name ? `default: ${name}` : "first and last name for registration walls";
+  }
 }
 
 async function refresh() {
@@ -865,8 +895,10 @@ function exitEdit() {
   $("btn-save").textContent = "Add event";
   $("btn-cancel").hidden = true;
   $("f-url").value = "";
+  $("f-platform").value = "";
   $("f-note").value = "";
   $("f-email").value = "";
+  $("f-name").value = "";
   $("f-mic").checked = false;
   $("f-folder").value = "";
   $("f-rrule").value = "";
@@ -883,8 +915,10 @@ function startEdit(entry) {
   $("f-date").value = date || "";
   $("f-time").value = time || "10:00";
   $("f-url").value = entry.url || "";
+  $("f-platform").value = entry.platform || "";
   $("f-note").value = entry.note || "";
   $("f-email").value = entry.email || "";
+  $("f-name").value = entry.name || "";
   $("f-folder").value = entry.output_dir || "";
   $("f-tz").value = entry.tz || "";
   $("f-mic").checked = !!entry.mic;
@@ -1160,11 +1194,13 @@ $("add-form").addEventListener("submit", async (event) => {
     const body = JSON.stringify({
       when,
       url: $("f-url").value.trim(),
+      platform: $("f-platform").value || null,
       note: $("f-note").value.trim(),
       rrule: buildRule(),
       tz: $("f-tz").value.trim() || null,
       output_dir: $("f-folder").value.trim() || null,
       email: $("f-email").value.trim() || null,
+      name: $("f-name").value.trim() || null,
       mic: $("f-mic").checked,
     });
     if (editingId) {
@@ -1184,8 +1220,10 @@ $("add-form").addEventListener("submit", async (event) => {
       body,
     });
     $("f-url").value = "";
+    $("f-platform").value = "";
     $("f-note").value = "";
     $("f-email").value = "";
+    $("f-name").value = "";
     $("f-mic").checked = false;
     $("f-folder").value = "";
     formDirty = false;
@@ -1208,6 +1246,10 @@ $("s-email").addEventListener("input", (event) => {
   event.target.dataset.dirty = "1";
 });
 
+$("s-name").addEventListener("input", (event) => {
+  event.target.dataset.dirty = "1";
+});
+
 $("s-notify").addEventListener("input", (event) => {
   event.target.dataset.dirty = "1";
 });
@@ -1225,12 +1267,14 @@ $("out-form").addEventListener("submit", async (event) => {
       body: JSON.stringify({
         output_dir: $("f-output").value.trim(),
         email: $("s-email").value.trim(),
+        name: $("s-name").value.trim(),
         notify_url: $("s-notify").value.trim(),
         calendar_url: $("s-calendar").value.trim(),
       }),
     });
     delete $("f-output").dataset.dirty;
     delete $("s-email").dataset.dirty;
+    delete $("s-name").dataset.dirty;
     delete $("s-notify").dataset.dirty;
     delete $("s-calendar").dataset.dirty;
     toast(
@@ -1263,7 +1307,9 @@ let lastRuns = [];
 let rulesKey = "";
 let runsKey = "";
 let logPaused = false;
-const ERROR_FOR = { url: "err-url", tz: "err-tz", folder: "err-folder", email: "err-email" };
+const ERROR_FOR = {
+  url: "err-url", tz: "err-tz", folder: "err-folder", email: "err-email", platform: "err-platform",
+};
 
 function duplicateEntry(entry) {
   startEdit(entry);
@@ -1392,6 +1438,18 @@ async function renderRuns() {
   } catch (err) { /* optional card */ }
 }
 
+$("btn-clear-runs").addEventListener("click", async () => {
+  if (!confirm("Clear the run history? Recordings, reports and screenshots are kept.")) return;
+  try {
+    const result = await api("/api/runs", { method: "DELETE" });
+    runsKey = "";
+    toast(`cleared ${result.removed} run record(s)`);
+    await refresh();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 function showDetails(entry) {
   const dialog = $("detail-dialog");
   $("detail-title").textContent = entry.note || entry.start;
@@ -1496,6 +1554,7 @@ async function validateForm() {
       method: "POST",
       body: JSON.stringify({
         url: $("f-url").value.trim(),
+        platform: $("f-platform").value || null,
         when: `${$("f-date").value} ${$("f-time").value}`,
         tz: $("f-tz").value.trim(),
         output_dir: $("f-folder").value.trim(),
@@ -1586,7 +1645,7 @@ $("log-download").addEventListener("click", () => {
 });
 $("log-errors").addEventListener("change", renderLog);
 
-for (const id of ["f-url", "f-tz", "f-folder", "f-email"]) {
+for (const id of ["f-url", "f-platform", "f-tz", "f-folder", "f-email"]) {
   $(id).addEventListener("blur", () => { validateForm(); });
 }
 $("add-form").addEventListener("input", () => { formDirty = true; });

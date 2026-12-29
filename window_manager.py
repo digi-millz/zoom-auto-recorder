@@ -1,5 +1,8 @@
 """Launch the Zoom client, locate its meeting window and maximise it (Windows only).
 
+A browser platform (Demio, Google Meet) has no client to launch: ``browser.py`` opens the page in its own profile
+and its windows are enumerated by the ``--user-data-dir`` in the process command line (``iter_profile_windows``).
+
 The Windows API is bound lazily and with explicit prototypes: passing an ``HWND``
 as a plain Python int truncates it on 64-bit builds, so every function used here
 has ``argtypes``/``restype`` set.
@@ -18,10 +21,13 @@ import time
 from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import psutil
+
+import platforms
 
 log = logging.getLogger(__name__)
 
@@ -29,26 +35,18 @@ SW_RESTORE = 9
 SW_MAXIMIZE = 3
 SW_SHOW = 5
 
-# Zoom window classes as observed on the desktop client.
-PRIMARY_MEETING_CLASSES = frozenset(
-    {
-        "ZPContentViewWndClass",        # meeting content/frame (older builds)
-        "ZPMeetingMainWndClass",        # meeting frame
-        "ConfMultiTabContentWndClass",  # in-meeting window (Zoom Workplace 7.x)
-        "zWaitingRoomWndClass",         # waiting room
-        "zChangeNameWndClass",          # pre-join name prompt
-    }
-)
-
-SECONDARY_CLASSES = frozenset({"zVideoShowWndClass"})  # fullscreen/pop-out video
-EXCLUDED_CLASSES = frozenset({"ZPPTMainFrmWndClass"})  # Zoom home/Workplace window
-HOME_TITLES = frozenset({"zoom", "zoom workplace", "zoom cloud meetings", "zoom meetings"})
-MEETING_TITLE_MARKERS = ("zoom meeting", "zoom webinar")
-ZOOM_PROCESS = "zoom.exe"
+# Zoom's window facts live in platforms.ZOOM (one source for the client, the browser platforms and the UI).
+PRIMARY_MEETING_CLASSES = platforms.ZOOM.primary_classes
+SECONDARY_CLASSES = platforms.ZOOM.secondary_classes
+EXCLUDED_CLASSES = platforms.ZOOM.excluded_classes
+HOME_TITLES = platforms.ZOOM.home_titles
+MEETING_TITLE_MARKERS = platforms.ZOOM.title_markers
+BROWSER_WINDOW_CLASSES = platforms.BROWSER_WINDOW_CLASSES
+ZOOM_PROCESS = platforms.ZOOM.process_names[0]
 
 
 class WindowNotFound(RuntimeError):
-    """Raised when no Zoom meeting window appears before the deadline."""
+    """Raised when no meeting window appears before the deadline."""
 
 
 @dataclass(frozen=True)
@@ -100,6 +98,7 @@ def to_zoommtg(url: str, passcode: str | None = None) -> str | None:
 def select_meeting_window(
     windows: Iterable[WindowInfo],
     *,
+    platform: platforms.Platform = platforms.ZOOM,
     extra_classes: Iterable[str] = (),
     title_pattern=None,
     allow_hidden: bool = False,
@@ -113,26 +112,38 @@ def select_meeting_window(
     The join path leaves it off — Zoom shows a window before anyone can join — but the recording monitor turns
     it on, because a hidden meeting window still means the meeting is running (measured 2026-11-28: two hidden
     ``ConfMultiTabContentWndClass`` windows, capture black, and the recorder could not find the meeting at all).
+
+    A browser platform has none of these classes or titles: its window is found by the profile it was launched
+    with, so any qualifying Chromium frame from that profile is the meeting.
     """
+    if platform.kind == platforms.BROWSER:
+        return select_browser_window(windows, allow_hidden=allow_hidden)
+
+    primary = platform.primary_classes or PRIMARY_MEETING_CLASSES
+    secondary = platform.secondary_classes or SECONDARY_CLASSES
+    excluded = platform.excluded_classes or EXCLUDED_CLASSES
+    home_titles = platform.home_titles or HOME_TITLES
+    markers = platform.title_markers or MEETING_TITLE_MARKERS
+
     best: WindowInfo | None = None
     best_key: tuple[int, bool, int] = (0, False, 0)
     for window in windows:
         if (not window.visible and not allow_hidden) or not window.title.strip():
             continue
-        if window.cls in EXCLUDED_CLASSES:
+        if window.cls in excluded:
             continue
 
         title = window.title.strip().lower()
         score = 0
-        if window.cls in PRIMARY_MEETING_CLASSES or window.cls in extra_classes:
+        if window.cls in primary or window.cls in extra_classes:
             score += 10
-        elif window.cls in SECONDARY_CLASSES:
+        elif window.cls in secondary:
             score += 3
         if title_pattern is not None and title_pattern.search(window.title):
             score += 10
-        if any(marker in title for marker in MEETING_TITLE_MARKERS):
+        if any(marker in title for marker in markers):
             score += 1
-        if title in HOME_TITLES:
+        if title in home_titles:
             # A *hidden* frame titled "Zoom Workplace" is the meeting window Zoom leaves behind after the call;
             # recording it produces black frames for as long as nobody notices (measured 2026-11-28: 4.16 GB of
             # black after the meeting ended). A visible one can be the waiting room, which is deliberately kept
@@ -145,6 +156,30 @@ def select_meeting_window(
 
         key = (score, window.visible, window.area)
         if key > best_key:
+            best, best_key = window, key
+    return best
+
+
+def select_browser_window(
+    windows: Iterable[WindowInfo], *, allow_hidden: bool = False
+) -> WindowInfo | None:
+    """Largest titled Chromium frame (visible beats hidden, larger beats smaller).
+
+    Callers enumerate one dedicated profile (``iter_profile_windows``), so every window seen here belongs to the
+    recorder; Chrome's helper windows are untitled and drop out. Nothing is scored on the page title because the
+    title is the webinar's, not the platform's.
+    """
+    best: WindowInfo | None = None
+    best_key: tuple[bool, int] = (False, 0)
+    for window in windows:
+        if window.cls not in BROWSER_WINDOW_CLASSES:
+            continue
+        if not window.visible and not allow_hidden:
+            continue
+        if not window.title.strip():
+            continue
+        key = (window.visible, window.area)
+        if best is None or key > best_key:
             best, best_key = window, key
     return best
 
@@ -203,7 +238,7 @@ def is_windows() -> bool:
 
 def _require_windows() -> None:
     if _user32 is None:
-        raise RuntimeError("Zoom window automation requires Windows")
+        raise RuntimeError("window automation requires Windows")
 
 
 def _window_text(hwnd: int) -> str:
@@ -235,9 +270,29 @@ def _process_names(pids: Sequence[int]) -> dict[int, str]:
     return names
 
 
-def iter_windows(process_name: str = ZOOM_PROCESS) -> list[WindowInfo]:
-    """Enumerate top-level windows owned by *process_name*."""
+def iter_windows(
+    process_names: str | Iterable[str] = ZOOM_PROCESS,
+    *,
+    pids: Iterable[int] | None = None,
+) -> list[WindowInfo]:
+    """Enumerate top-level windows owned by *process_names*, or by *pids* when those are given.
+
+    Browsers are found by pid: every Chrome window has the same image name, so the launched profile's process
+    command lines (``profile_pids``) are the only thing that distinguishes the recorder's window from the user's
+    own browsing.
+    """
     _require_windows()
+    wanted_pids = set(pids or ())
+    if wanted_pids:
+        wanted_names: set[str] = set()
+    else:
+        wanted_names = (
+            {process_names.lower()}
+            if isinstance(process_names, str)
+            else {str(name).lower() for name in process_names}
+        )
+        if not wanted_names:
+            return []
     handles: list[int] = []
 
     @_EnumWindowsProc
@@ -247,17 +302,17 @@ def iter_windows(process_name: str = ZOOM_PROCESS) -> list[WindowInfo]:
 
     _user32.EnumWindows(_collect, 0)
 
-    pids: dict[int, int] = {}
+    owners: dict[int, int] = {}
     for hwnd in handles:
         pid = wintypes.DWORD()
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value:
-            pids[hwnd] = pid.value
-    names = _process_names(list(pids.values()))
+            owners[hwnd] = pid.value
+    names = {} if wanted_pids else _process_names(list(owners.values()))
 
     windows: list[WindowInfo] = []
-    for hwnd, pid in pids.items():
-        if names.get(pid) != process_name:
+    for hwnd, pid in owners.items():
+        if pid not in wanted_pids and names.get(pid) not in wanted_names:
             continue
         rect = wintypes.RECT()
         _user32.GetWindowRect(hwnd, ctypes.byref(rect))
@@ -275,6 +330,64 @@ def iter_windows(process_name: str = ZOOM_PROCESS) -> list[WindowInfo]:
     return windows
 
 
+# Reading every process's command line costs ~55 ms here; the watcher asks once per poll (0.7 s) and the monitor
+# once per second, so the answer is cached for one poll interval. Two seconds is well inside the join timeout and
+# the close grace, and it keeps a long webinar from burning a core on process enumeration.
+PROFILE_CACHE_TTL = 2.0
+_profile_cache: dict[str, tuple[float, set[int]]] = {}
+
+
+def profile_pids(profile_dir: str | Path) -> set[int]:
+    """Pids of browser processes launched with *profile_dir* in their command line."""
+    needle = str(Path(profile_dir)).lower()
+    if not needle:
+        return set()
+    now = time.monotonic()
+    cached = _profile_cache.get(needle)
+    if cached is not None and now - cached[0] < PROFILE_CACHE_TTL:
+        return set(cached[1])
+    found: set[int] = set()
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            command_line = proc.info.get("cmdline") or []
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        if any(needle in str(part).lower() for part in command_line):
+            try:
+                found.add(int(proc.info["pid"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+    _profile_cache[needle] = (now, found)
+    return set(found)
+
+
+def iter_profile_windows(profile_dir: str | Path) -> list[WindowInfo]:
+    """Top-level windows of the browser processes using *profile_dir*."""
+    return iter_windows((), pids=profile_pids(profile_dir))
+
+
+def close_extra_profile_windows(profile_dir: str | Path, keep_hwnd: int) -> int:
+    """Close the profile's visible windows other than *keep_hwnd* (first-run flyouts, promos).
+
+    The profile belongs to the recorder, so anything else in it is browser chrome nobody asked for. Leaving such
+    a flyout up is not cosmetic: it is a top-level window that steals the foreground between the click into a form
+    field and the keystrokes meant for it (measured 2026-12-29, Edge's sync flyout).
+    """
+    _require_windows()
+    closed = 0
+    for window in iter_profile_windows(profile_dir):
+        if not window.visible or window.hwnd == keep_hwnd:
+            continue
+        close_window(window.hwnd)
+        closed += 1
+    return closed
+
+
+def close_profile_windows(profile_dir: str | Path) -> int:
+    """Ask every visible window of *profile_dir* to close (WM_CLOSE); returns how many were asked."""
+    return close_extra_profile_windows(profile_dir, keep_hwnd=0)
+
+
 def find_process(process_name: str = ZOOM_PROCESS) -> int | None:
     """Return the pid of the first process with *process_name*, else ``None``."""
 
@@ -288,21 +401,35 @@ def find_process(process_name: str = ZOOM_PROCESS) -> int | None:
     return None
 
 
+def _live_windows(
+    platform: platforms.Platform,
+    profile_dir: str | Path | None,
+    process_name: str | None = None,
+) -> list[WindowInfo]:
+    """Windows worth selecting from for this platform: the client's processes, or the launched browser profile."""
+    if platform.kind == platforms.BROWSER:
+        return iter_profile_windows(profile_dir) if profile_dir else []
+    return iter_windows(process_name or platform.process_names)
+
+
 def current_meeting_window(
-    process_name: str = ZOOM_PROCESS,
+    process_name: str | None = None,
     *,
+    platform: platforms.Platform = platforms.ZOOM,
+    profile_dir: str | Path | None = None,
     extra_classes: Iterable[str] = (),
     title_pattern=None,
     allow_hidden: bool = False,
 ) -> WindowInfo | None:
-    """Snapshot of the Zoom meeting window right now, or ``None``.
+    """Snapshot of the meeting window right now, or ``None``.
 
     Used by the recording monitor: re-enumerating avoids treating a window
     recreation (screen share, fullscreen toggle) as the meeting ending.
     """
     _require_windows()
     return select_meeting_window(
-        iter_windows(process_name),
+        _live_windows(platform, profile_dir, process_name),
+        platform=platform,
         extra_classes=extra_classes,
         title_pattern=title_pattern,
         allow_hidden=allow_hidden,
@@ -311,25 +438,31 @@ def current_meeting_window(
 
 def find_meeting_window(
     *,
-    process_name: str = ZOOM_PROCESS,
+    process_name: str | None = None,
+    platform: platforms.Platform = platforms.ZOOM,
+    profile_dir: str | Path | None = None,
     timeout: float = 300.0,
     poll: float = 1.0,
     extra_classes: Iterable[str] = (),
     title_pattern=None,
 ) -> WindowInfo:
-    """Poll for a Zoom meeting window until *timeout* seconds elapse."""
+    """Poll for the meeting window until *timeout* seconds elapse."""
     _require_windows()
     deadline = time.monotonic() + timeout
     last_dump = -1.0
 
     while True:
-        windows = iter_windows(process_name)
+        windows = _live_windows(platform, profile_dir, process_name)
         match = select_meeting_window(
-            windows, extra_classes=extra_classes, title_pattern=title_pattern
+            windows,
+            platform=platform,
+            extra_classes=extra_classes,
+            title_pattern=title_pattern,
         )
         if match is not None:
             log.info(
-                "found Zoom meeting window hwnd=%#x pid=%s class=%r title=%r",
+                "found the %s window hwnd=%#x pid=%s class=%r title=%r",
+                platform.label,
                 match.hwnd,
                 match.pid,
                 match.cls,
@@ -341,13 +474,15 @@ def find_meeting_window(
         if windows and now - last_dump >= 5.0:
             last_dump = now
             log.debug(
-                "candidate Zoom windows: %s",
+                "candidate %s windows: %s",
+                platform.label,
                 [(w.cls, w.title, w.visible) for w in windows],
             )
         if now >= deadline:
             seen = [(w.cls, w.title, w.visible) for w in windows]
             raise WindowNotFound(
-                f"no Zoom meeting window after {timeout:.0f}s (zoom windows seen: {seen})"
+                f"no {platform.label} meeting window after {timeout:.0f}s "
+                f"(windows seen: {seen})"
             )
         time.sleep(poll)
 
@@ -401,6 +536,25 @@ def force_foreground(hwnd: int) -> None:
             _user32.AttachThreadInput(foreground_tid, target_tid, False)
     else:  # pragma: no cover - depends on desktop state
         _user32.BringWindowToTop(hwnd)
+
+
+def is_foreground(hwnd: int) -> bool:
+    """True when Windows delivers keyboard input to *hwnd*."""
+    _require_windows()
+    return _user32.GetForegroundWindow() == hwnd
+
+
+def bring_to_front(hwnd: int) -> bool:
+    """Show, un-minimise and raise *hwnd*, then prove it owns the foreground.
+
+    A synthetic click at absolute coordinates hits whatever is topmost at that point. Windows is allowed to
+    refuse a foreground request, so the caller must retry this rather than click and hope.
+    """
+    _require_windows()
+    show_window(hwnd)
+    restore_window(hwnd)
+    force_foreground(hwnd)
+    return is_foreground(hwnd)
 
 
 

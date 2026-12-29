@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 
+import platforms
 import scene
 from window_manager import WindowInfo
 
@@ -264,3 +265,37 @@ class CaptureProbeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BrowserSceneTests(unittest.TestCase):
+    """A browser recording is captured from the browser window and its own audio, under its own source names."""
+
+    BROWSE = WindowInfo(
+        hwnd=0x2222, pid=4321, title="Meet - abc-defg-hij",
+        cls="Chrome_WidgetWin_1", visible=True, width=1600, height=900,
+    )
+
+    def test_the_window_value_names_the_browser_exe(self) -> None:
+        self.assertEqual(
+            scene.window_settings(self.BROWSE, "chrome.exe")["window"],
+            "Meet - abc-defg-hij:Chrome_WidgetWin_1:chrome.exe",
+        )
+        self.assertEqual(
+            scene.audio_settings(self.BROWSE, "msedge.exe"),
+            {"window": "Meet - abc-defg-hij:Chrome_WidgetWin_1:msedge.exe"},
+        )
+
+    def test_platforms_do_not_share_scene_or_source_names(self) -> None:
+        zoom = scene.names(platforms.ZOOM)
+        demio = scene.names(platforms.DEMIO)
+        self.assertEqual(zoom["window_source"], scene.WINDOW_SOURCE)
+        self.assertNotEqual(zoom["scene"], demio["scene"])
+        self.assertNotEqual(zoom["window_source"], demio["window_source"])
+        self.assertNotEqual(zoom["audio_source"], demio["audio_source"])
+
+    def test_prepare_creates_the_browser_scene_and_source(self) -> None:
+        obsserver = FakeOBS()
+        scene.prepare(obsserver, self.BROWSE, exe="chrome.exe", **scene.names(platforms.MEET))
+        self.assertIn("Google Meet recorder", obsserver.scenes)
+        self.assertIn("Google Meet window", obsserver.inputs)
+        self.assertIn("Google Meet audio", obsserver.inputs)

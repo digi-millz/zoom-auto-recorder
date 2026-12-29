@@ -184,6 +184,14 @@ class Rules:
     deny: tuple[str, ...] = DEFAULT_DENY
 
     def for_scope(self, scope: str) -> tuple[Rule, ...]:
+        """Rules that may run against a window of *scope*.
+
+        ``any`` means any **Zoom** window (``join-audio`` is the audio dropdown of the client's dialogs). A web
+        page is a different surface full of ordinary prose, so ``browser`` gets exactly its own rules and never
+        inherits the client's — a page that happens to say "Continue" must not be clicked.
+        """
+        if scope == "browser":
+            return tuple(r for r in self.rules if r.scope == "browser")
         return tuple(r for r in self.rules if r.scope in ("any", scope))
 
     def without(self, *names: str) -> "Rules":
@@ -416,6 +424,37 @@ DEFAULT_RULES = Rules(
             labels=("Leave Meeting",),
             scope="meeting",
             max_fires=1,
+        ),
+
+        # -- browser platforms (Demio, Google Meet) -- the whole page is the window, so every label here is a
+        # button on it. "Turn off microphone" first: joining a webinar with the local mic live echoes into the
+        # call for everyone, and the recorder captures remote audio anyway. None of these clicks is blind —
+        # each is a located label followed by a verification read, and one that does not appear is left alone.
+        Rule(
+            name="browser-mute",
+            labels=("Turn off microphone",),
+            scope="browser",
+            max_fires=1,
+            threshold=0.92,
+        ),
+        Rule(
+            name="browser-meet-join",
+            labels=("Join now", "Ask to join", "Join anyway"),
+            scope="browser",
+            max_fires=2,
+        ),
+        Rule(
+            name="browser-demio-join",
+            labels=("Join Room", "Enter Room", "Join Event"),
+            scope="browser",
+            max_fires=2,
+        ),
+        Rule(
+            name="browser-consent",
+            labels=("Got it",),
+            scope="browser",
+            max_fires=1,
+            threshold=0.95,
         ),
     ),
     deny=DEFAULT_DENY,

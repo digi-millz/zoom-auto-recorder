@@ -22,6 +22,7 @@ from typing import Iterable
 import psutil
 
 import invite
+import platforms
 import recurrence
 
 from scheduler import START_FORMAT, ScheduleError, parse_when
@@ -68,11 +69,13 @@ class Entry:
     output_dir: str | None = None
     note: str = ""
     email: str | None = None  # Zoom prejoin email for this meeting; empty uses the global default
+    name: str | None = None  # full name for registration walls (browser platforms); empty uses the global default
     repeat: str | None = None  # legacy: "weekly" / "weekdays"; kept for old schedule files
     rrule: str | None = None  # RFC 5545 recurrence, e.g. "FREQ=WEEKLY;INTERVAL=2;BYDAY=WE"
     tz: str | None = None  # IANA zone name; empty means this machine's zone
     anchor: str | None = None  # first start, so COUNT/UNTIL keep counting from the beginning
     mic: bool = False  # also capture this machine's microphone; remote audio is always captured
+    platform: str | None = None  # "zoom" / "demio" / "meet"; None = derive from the URL
     status: str = STATUS_PENDING
     created: str = ""
     started: str | None = None  # ISO timestamp of the session that is recording this entry
@@ -110,6 +113,18 @@ def validated_output_dir(value: str | Path | None) -> str | None:
     if path.exists() and not path.is_dir():
         raise ScheduleError(f"output_dir is a file, not a folder: {path}")
     return str(path)
+
+
+def _platform_id(platform_id: object, url: str) -> str | None:
+    """The platform id to persist for an entry, or ``None`` when the link is not recognised.
+
+    An explicit id must not contradict the link (a Meet link recorded "as Demio" opens the wrong page and then
+    fails with no window); ``None``/``auto`` means detect it.
+    """
+    try:
+        return platforms.id_for(str(platform_id) if platform_id is not None else None, url)
+    except ValueError as exc:
+        raise ScheduleError(str(exc)) from exc
 
 
 def _as_bool(value: object) -> bool:
@@ -226,10 +241,12 @@ class ScheduleStore:
         output_dir: str | None = None,
         note: str = "",
         email: str | None = None,
+        name: str | None = None,
         repeat: str | None = None,
         rrule: str | None = None,
         tz: str | None = None,
         mic: bool = False,
+        platform: str | None = None,
     ) -> Entry:
         repeat = (repeat or "").strip().lower() or None
         if repeat in ("none", "once"):
@@ -246,10 +263,16 @@ class ScheduleStore:
         clean_email = (email or "").strip() or None
         if clean_email and ("@" not in clean_email or clean_email.endswith("@")):
             raise ScheduleError(f"{clean_email!r} is not an email address")
+        clean_name = " ".join((name or "").split()) or None
         self.reload()
         # Accept a whole pasted invite: keep the canonical link (with ?pwd=) so the runner never has to type a
-        # passcode, and so two people pasting the same meeting in different shapes dedupe to one entry.
-        canonical_url = invite.parse(url).url or url.strip()
+        # passcode, and so two people pasting the same meeting in different shapes dedupe to one entry. Only a
+        # Zoom link is rewritten: the parser's bare-digit fallback would otherwise turn a Demio `/ref/123456789`
+        # hash into a Zoom meeting.
+        room = invite.parse(url)
+        canonical_url = url.strip()
+        if room.url and platforms.for_url(room.url) is platforms.ZOOM:
+            canonical_url = room.url
         entry = Entry(
             id=uuid.uuid4().hex[:8],
             url=canonical_url,
@@ -257,11 +280,13 @@ class ScheduleStore:
             output_dir=validated_output_dir(output_dir),
             note=note.strip(),
             email=clean_email,
+            name=clean_name,
             repeat=repeat or None,
             rrule=spec or None,
             tz=(tz or "").strip() or None,
             anchor=start.strftime(START_FORMAT) if spec else None,
             mic=bool(mic),
+            platform=_platform_id(platform, canonical_url),
             created=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         )
         self.entries.append(entry)
@@ -274,7 +299,10 @@ class ScheduleStore:
         Only the keys passed are touched; ``None`` means "leave alone" (so a CLI flag that was not given cannot
         blank a value). Validation runs before anything is written, so a bad edit leaves the file untouched.
         """
-        allowed = {"url", "start_at", "output_dir", "note", "email", "repeat", "rrule", "tz", "mic"}
+        allowed = {
+            "url", "start_at", "output_dir", "note", "email", "name", "repeat", "rrule", "tz", "mic",
+            "platform",
+        }
         unknown = set(changes) - allowed
         if unknown:
             raise ScheduleError(f"cannot edit {sorted(unknown)}")
@@ -319,8 +347,15 @@ class ScheduleStore:
         entry.tz = tz
         entry.anchor = start.strftime(START_FORMAT) if spec else None
         entry.email = email
+        if changes.get("name") is not None:
+            entry.name = " ".join(str(changes["name"]).split()) or None
         if changes.get("url") is not None:
             entry.url = str(changes["url"]).strip()
+        # A new link re-detects the platform unless the caller chose one; a Meet link must not stay "zoom".
+        if changes.get("platform") is not None:
+            entry.platform = _platform_id(changes["platform"], entry.url)
+        elif changes.get("url") is not None:
+            entry.platform = _platform_id(None, entry.url)
         if changes.get("note") is not None:
             entry.note = str(changes["note"]).strip()
         if changes.get("output_dir") is not None:
@@ -470,6 +505,30 @@ def append_run(schedule_path: str | Path, record: dict[str, object]) -> Path:
     with target.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
     return target
+
+
+def run_reports_dir(schedule_path: str | Path) -> Path:
+    """Where per-run HTML reports live: ``logs/reports/`` next to the schedule file."""
+    path = Path(schedule_path).expanduser().resolve()
+    return path.with_name("logs") / "reports"
+
+
+def clear_runs(schedule_path: str | Path) -> int:
+    """Delete ``logs/runs.jsonl`` and return how many records it held.
+
+    Deleting (not truncating) is safe: ``append_run`` recreates the file on the next session, and ``read_runs``
+    already treats a missing file as "no runs". A damaged line still counts as a line removed.
+    """
+    target = runs_path(schedule_path)
+    try:
+        records = sum(1 for line in target.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip())
+    except OSError:
+        return 0
+    try:
+        target.unlink()
+    except OSError:
+        return 0
+    return records
 
 
 def read_runs(schedule_path: str | Path, limit: int = 20) -> list[dict[str, object]]:

@@ -1,10 +1,10 @@
 # zoom-auto-recorder
 
-Schedules a Zoom meeting, opens it with the Zoom desktop client, maximises the
-meeting window, starts an OBS Studio recording over `obs-websocket` v5, and
-stops that recording when the meeting window closes.
+Schedules a meeting, opens it (the Zoom desktop client, or a Demio / Google Meet page in its own browser window),
+maximises the meeting window, starts an OBS Studio recording over `obs-websocket` v5, and stops that recording
+when the meeting window closes.
 
-Windows only — it drives the Win32 window APIs and the Zoom desktop app.
+Windows only — it drives the Win32 window APIs and the conferencing app.
 
 ```
 zoom-auto-recorder/
@@ -12,11 +12,13 @@ zoom-auto-recorder/
 ├── store.py               # schedule.json (entries + settings), roll-forward, lock, stop marker
 ├── scheduler.py           # date parsing, countdown
 ├── recurrence.py          # RRULE + timezone maths (the only place occurrences are computed)
+├── platforms.py           # per-platform facts: URL host, window classes, rule scope, OBS exe
+├── browser.py             # a webinar page in its own --app browser profile, closed after the session
 ├── window_manager.py      # zoommtg launch, window discovery/selection, clicks, typing
 ├── obs_controller.py      # obs-websocket v5 client, record control, crash-marker guard
 ├── scene.py               # OBS scene: window capture, per-process audio, mic policy
 ├── postprocess.py         # remux, rename, ffprobe verification
-├── watcher.py, dialogs.py, chat.py # dialog + chat loop; rule matching; panel state and transcript
+├── watcher.py, dialogs.py, forms.py, chat.py # loop; dialog/registration/chat rules; panel state
 ├── ocr.py, win_capture.py # Windows OCR words and boxes; window frames, black-frame check
 ├── rules.json             # dialog labels and limits (data, not code)
 ├── webui.py, ui.html      # localhost calendar/control panel (token-guarded, single instance)
@@ -34,7 +36,7 @@ zoom-auto-recorder/
 ## Requirements
 
 - Windows 10/11, Python 3.13 (`setup.bat` builds the venv with `py -3.13`; `requires-python` enforces it).
-- Zoom desktop client, installed and **signed in**
+- Zoom desktop client, installed and **signed in** — or Chrome/Edge for the browser platforms (Demio, Google Meet).
 - OBS Studio 28+ (ships obs-websocket 5.x). No scene to build: the recorder creates the Zoom-window capture and
   the per-process audio source itself and makes that scene live before every recording.
 - Text recognition for Zoom's dialogs comes from Windows OCR via `pywinrt`; `pip install -r requirements.txt` pins it.
@@ -49,6 +51,29 @@ python main.py record `
   --start "2026-11-09 18:30" `
   --output-dir "./recordings"
 ```
+
+The platform is read from the link (`zoom.us`, `demio.com`, `meet.google.com`); a self-hosted or renamed host needs
+`--platform`. Browser platforms open in a dedicated `--app` window under
+`%LOCALAPPDATA%\zoom-recorder\browser\<platform>`, so the window the recorder owns is identifiable and its audio
+capture stays limited to it:
+
+```powershell
+python main.py record --url "https://meet.google.com/abc-defg-hij" --start "2026-11-09 18:30"
+python main.py add "11/9/26 10am https://my.demio.com/ref/AbCdEf123"
+```
+
+A page that asks for a name/email before the join control (the Zoom-webinar registration shape: First name /
+Last name / Email + Register) is filled from the entry's **Registration name** and email — the name/email in the
+Settings card are the defaults — and submitted only after every field is verified:
+
+```powershell
+python main.py record --url "https://webinar.example.com/register/abc" --start "2026-11-09 18:30" `
+  --name "Ada Lovelace" --email "ada@example.com"
+```
+
+Labels live in `rules.json` → `"registration"`. Nothing is typed without a configured identity, and a field that
+does not take its value after two attempts raises `needs_attention` instead of submitting a partial form. Google's
+sign-in wall is **not** automated: sign the recorder's browser profile in once, and the session reuses it.
 
 Start with a password-protected OBS server:
 
@@ -186,7 +211,9 @@ Add form:
 - **Date / Time** — clicking a calendar day fills the date; a fresh page defaults to the next half-hour, and a
   start in the past is flagged (the runner only takes it within `--max-late`). Clicking a day that already has one
   event opens that event instead, so a repeat date edits the whole series.
-- **Zoom link** — the whole invite can be pasted; the meeting ID and passcode are extracted.
+- **Meeting link / Platform** — a Zoom join link, a Demio link or a Google Meet link; the platform is read from
+  the host (`auto`, the default) and can be forced for a self-hosted or renamed host. A whole Zoom invite can be
+  pasted into the link field; the meeting ID and passcode are extracted.
 - **Paste an invitation** — one field takes a join link or a whole invite (`Meeting ID: … Passcode: …`);
   **Read invite** fills the link with the passcode and shows the meeting it understood. URL, timezone, folder,
   email and date are validated per field before **Add event** (and on blur), and the button cannot double-submit.
@@ -199,9 +226,12 @@ Add form:
   zone, which is when the recording will actually start.
 - **Save this one to** — per-event recordings folder, overriding the global one.
 - **Zoom email** — per-event prejoin address, overriding the Settings default.
-- **Settings** card — recordings folder (`settings.output_dir`), Zoom email (`settings.email`), and an optional
-  **notify webhook** (`settings.notify_url`). The runner re-reads the folder per event and the webhook per run, so
-  changes take effect without a restart.
+- **Registration name** — per-event full name for a registration wall (`rules.json` → `"registration"`); the
+  Settings value is the default. With no name or email configured, a wall raises `needs_attention` instead of
+  submitting a half-filled form.
+- **Settings** card — recordings folder (`settings.output_dir`), Zoom email (`settings.email`), registration name
+   (`settings.name`), and an optional **notify webhook** (`settings.notify_url`). The runner re-reads the folder per
+   event and the webhook per run, so changes take effect without a restart.
 
 - **Teach a dialog** card — the watcher's screenshots of dialogs it did not recognise (one per window class).
   Type the button you can see, pick a scope, and **Teach** appends a rule to `rules.json`: denylisted labels are
@@ -213,9 +243,10 @@ Add form:
   the mix twice.
 
 - **Recent runs** card — the newest 20 lines of `logs/runs.jsonl` with status, length, size and file. **Report**
-  and **Chat** open the self-contained artefacts from `logs/reports/` and `<folder>\*_chat.txt`; **Verify** runs
-  ffprobe and shows PASS/FAIL inline; **Show** opens Explorer with the file selected. Every action is restricted to
-  files the run log itself names.
+   and **Chat** open the self-contained artefacts from `logs/reports/` and `<folder>\*_chat.txt`; **Verify** runs
+   ffprobe and shows PASS/FAIL inline; **Show** opens Explorer with the file selected. Every action is restricted to
+   files the run log itself names. **Clear** deletes the history after a confirm (the same as `runs --clear`:
+   recordings, reports and screenshots stay). Nothing clears this card automatically.
 - **Rules in `rules.json`** — the file's rules with their scope and labels, and **Disable** removes one (a `.bak`
   copy is written first). A rule learned in the Teach card appears here immediately.
 - **Import feed now / Test webhook** — run the same calendar import as the runner and report how many meetings were
@@ -314,7 +345,12 @@ screenshot embedded as a data URI, so the file stands alone. `runs` prints its p
 python main.py runs                 # last 10, newest first
 python main.py runs --limit 50
 python main.py runs --json          # one object per line, for scripts
+python main.py runs --clear         # delete logs/runs.jsonl (a new file starts on the next session)
+python main.py runs --clear --reports   # also delete the per-run HTML reports
 ```
+
+Clearing never touches recordings, screenshots or `runner.log` (that one is a rotating file the runner holds open).
+The UI's Runs card is empty after a refresh.
 
 ## Verify a recording
 
@@ -495,6 +531,19 @@ Run these once on the target machine; they cannot be automated here.
 ## Limitations
 
 - Windows only; no macOS/Linux support.
+- **Browser platforms are not live-verified yet.** Demio and Google Meet are captured from a Chromium window
+  (`Chrome_WidgetWin_1`) opened with `--app` in a dedicated profile, and joined by clicking a located label from
+  `rules.json` (`Join now`, `Ask to join`, `Join Room`, …) with a verification read. No real Demio or Meet session
+  has been recorded with this adapter, so treat a first run as a rehearsal: `main.py probe --url <link>` opens the
+  page in the same profile and reports what it would click. A page with no join control raises `needs_attention`
+  instead of being recorded silently. Per-process audio is Chrome's process tree — if a file turns out silent,
+  unmute OBS's `Desktop Audio`.
+- Chat transcription (`rules.json → chat`) is Zoom's toolbar OCR only; a browser page's chat is not captured.
+- A registration wall on a browser page is filled (name/email, each verified) and submitted only when every field
+  took its value; labels are `rules.json` → `"registration"`. Google's sign-in wall is not automated — it needs a
+  password, so the dedicated profile is signed in once and the session raises `needs_attention` if Meet still asks.
+- A Zoom **registration** page (`/webinar/register/…`, `/meeting/register/…`) is refused up front instead of
+  waiting out the join timeout: the client cannot join it. Paste the join link Zoom sends after registering.
 - **OBS is configured for you**: the scene, the Zoom-window capture (DXGI — Windows Graphics Capture renders
   Zoom's CEF windows black) and per-process audio. OBS's global `Desktop Audio`/`Mic/Aux` devices are muted on
   every run, because the desktop device already contains Zoom and would record every voice twice (echo).

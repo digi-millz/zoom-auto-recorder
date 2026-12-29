@@ -54,8 +54,51 @@
       "match": { "text": ["Leave Meeting"] },
       "action": { "kind": "clickText" },
       "max_fires": 1
+    },
+    {
+      "name": "browser-mute",
+      "scope": "browser",
+      "match": { "text": ["Turn off microphone"] },
+      "action": { "kind": "clickText" },
+      "max_fires": 1,
+      "threshold": 0.92
+    },
+    {
+      "name": "browser-meet-join",
+      "scope": "browser",
+      "match": { "text": ["Join now", "Ask to join", "Join anyway"] },
+      "action": { "kind": "clickText" },
+      "max_fires": 2
+    },
+    {
+      "name": "browser-demio-join",
+      "scope": "browser",
+      "match": { "text": ["Join Room", "Enter Room", "Join Event"] },
+      "action": { "kind": "clickText" },
+      "max_fires": 2
+    },
+    {
+      "name": "browser-consent",
+      "scope": "browser",
+      "match": { "text": ["Got it"] },
+      "action": { "kind": "clickText" },
+      "max_fires": 1,
+      "threshold": 0.95
     }
   ],
+  "registration": {
+    "enabled": true,
+    "fields": {
+      "email": ["Email address", "Email", "E-mail address", "Your email"],
+      "first": ["First name"],
+      "last": ["Last name"],
+      "name": ["Full name", "Your name"]
+    },
+    "open": ["Register", "Register now", "Sign up", "Reserve my spot", "Save my spot"],
+    "submit": ["Register", "Register now", "Submit", "Complete registration", "Sign up"],
+    "threshold": 0.9,
+    "max_attempts": 2
+  },
   "chat": {
     "enabled": true,
     "open_labels": ["Chat"],

@@ -257,3 +257,73 @@ Also re-confirmed the `OBS_PASSWORD` trap: the User environment value ended in *
 (`len=19`, `suffix='\r\r\r'`); passing the raw value fails the handshake, `rstrip("\r\n")` (`cli._obs_password`)
 authenticates. Practical consequence: never launch OBS for a timed meeting at the last minute — start it early
 enough to absorb an update restart.
+
+## 2026-12-08 — the prejoin Join click did nothing; the watcher outlived the session
+
+`2f3fe325` ("Wealth Creation Masterclass", 19:00) ended **exit 4** after the 300 s join timeout; OBS never
+started, so there is no file. The matcher read `Join` at score 1.00 and clicked `(1197, 733)` twice; both clicks
+were `click NOT verified` and the before/after PNGs are identical. The prejoin window was not foreground (a
+synthetic click hits whatever is topmost), and `force_foreground`'s result was never checked.
+
+The watcher thread also survived the failed session: `cli._record_session` returned on `WindowNotFound` before the
+`try/finally` that called `watcher.stop()`. It then clicked the recording notice at 19:05:41 and a
+`zChangeNameWndClass` titled "Leave meeting" at 20:59:31 — hours after the entry had finished.
+
+Fixes: `window_manager.bring_to_front` raises and then proves `GetForegroundWindow() == hwnd`;
+`DialogWatcher._raise` retries once and refuses to click when the target is not foreground. The pre-recording
+section of `_record_session` is wrapped in a `try/finally` that stops the watcher on every early return.
+`tests/test_watcher.py::ForegroundTests` and `tests/test_cli.py::WatcherLifecycleTests` cover both.
+
+## 2026-12-29 — Demio and Google Meet adapter added (not live-verified)
+
+Zoom is a client, the other two are web pages, so the recorder now has a platform layer (`platforms.py`) and a
+browser launcher (`browser.py`). Facts that were checked statically, not against a live session:
+
+- Both pages were joined by clicking a located label from `rules.json` (`scope: "browser"`: `Join now`,
+  `Ask to join`, `Join anyway`, `Join Room`, `Turn off microphone`) with the same foreground + verification read
+  the Zoom path uses. Demio's `Unique Join Link` needs no login; Meet may show `Ask to join` or a sign-in wall.
+- The window is identified by profile, not title: `--app=<url> --user-data-dir=%LOCALAPPDATA%\zoom-recorder\browser\<id>`
+  puts the profile path in the process command line, and `window_manager.profile_pids` matches on it.
+- OBS's window value is `"<page title>:Chrome_WidgetWin_1:<browser exe>"` with the same DXGI method; audio is the
+  per-process source for the profile's process tree. `--app` removes tabs and the address bar from the frame.
+- Not run: a real Demio or Meet webinar. Join clicks, Chrome's `PrintWindow` capture of a WebRTC page, and the
+  audio capture of Google's audio service child process are unmeasured. Run `main.py probe --url <link>`
+  (opens the same profile, prints the pages/decisions, closes the browser) before trusting a scheduled entry;
+  `docs/live-acceptance.md` holds the checks that need a meeting.
+
+## 2026-12-29 — registration walls (Demio / Meet pages), not live-verified
+
+A page in front of the join control that asks for name/email (the Zoom-webinar registration shape) is now
+negotiated by the browser watcher, never by the Zoom client path:
+
+- `forms.decide` (pure) returns at most one effect: fill one located field, submit, follow a landing page's
+  "Register now", or block with a reason. The watcher types, reads the window back and marks a field done only
+  when the value appears on the line it clicked; the submit button is not considered until every field the page
+  asks for is verified, and two misses are `needs_attention`.
+- Labels came from the Zoom-webinar registration page shape (`First name`, `Last name`, `Email`, `Register`);
+  they live in `rules.json` → `"registration"`. A page that only says `Continue` is not handled on purpose.
+- Identity is configured (`--name`/`--email`, the entry, or the UI Settings); with none the wall alerts and
+  nothing is typed. Google's sign-in wall is out of scope (password) — the dedicated browser profile is the place
+  to sign in once.
+- Also new: a Zoom `/webinar/register/…` link is refused up front (exit 1) instead of opening a browser tab and
+  polling for a Zoom window for the whole join timeout.
+- Not run: a real registration page. `tests/test_forms.py` and the watcher's `RegistrationWallTests` script the
+  OCR words; run `probe --url <registration link> --auto-accept` before trusting a scheduled entry.
+
+## 2026-12-29 — browser platforms: first live checks (local page + the real Demio link)
+
+- A local registration page in the recorder's own Edge profile: `First name` / `Last name` / `Email address`
+  were typed, each confirmed by reading the window back, `Register` clicked and the page advanced to its
+  `Join now` control; pids after close: none. (The Join click stayed unverified because the test button had no
+  handler — the page never changed, which is what verification is for.)
+- **Edge's first-run "We are now syncing your browsing data…" flyout is a separate top-level
+  `Chrome_WidgetWin_1` window and it takes the foreground.** Clicking a form field then typing lost every
+  keystroke to the flyout (`foreground` changed from the page to the flyout right after the click). Launching with
+  `--disable-sync --disable-background-networking --no-service-autorun --disable-features=msEdgeFirstRunExperience`
+  plus `close_extra_profile_windows(profile, keep=<page>)` removed it: a fresh profile then opened only the page
+  and a translate bubble (344×206), and the sweep closed the bubble.
+- The real link `https://event.demio.com/join/RWmpDst4IJH5zq15` opens the webinar page (title contains
+  "need to know to protect your family - Demio"); `probe` without `--auto-accept`: zero clicks, zero alerts, page
+  window selected over the bubble, browser closed with no leftover processes. No registration wall appeared.
+- Still unmeasured: a real Demio/Meet registration wall, and a recorded webinar (WebRTC capture + per-process
+  audio). `docs/live-acceptance.md` §7.

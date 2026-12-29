@@ -291,7 +291,7 @@ class RulesFileTests(unittest.TestCase):
         self.assertIn("join-audio", names)
         for rule in rules.rules:
             self.assertTrue(rule.labels, f"{rule.name} has no labels")
-            self.assertIn(rule.scope, {"any", "dialog", "prejoin", "meeting"})
+            self.assertIn(rule.scope, {"any", "dialog", "prejoin", "meeting", "browser"})
 
     def test_missing_file_falls_back_to_defaults(self) -> None:
         rules = dialogs.load_rules("does-not-exist.json")
@@ -301,6 +301,55 @@ class RulesFileTests(unittest.TestCase):
             [rule.name for rule in dialogs.DEFAULT_RULES.rules],
         )
         self.assertEqual(rules.deny, dialogs.DEFAULT_RULES.deny)
+
+
+class BrowserScopeTests(unittest.TestCase):
+    """A web page is text: it gets its own rules and none of the Zoom dialog ones."""
+
+    def setUp(self) -> None:
+        self.rules = dialogs.load_rules()
+
+    def page(self, *items: tuple[str, int, int, int]) -> list[Word]:
+        # OCR groups words by line, so the y coordinate is the line id: words at the same y are one label.
+        return [word(text, x, y, width, 28, y) for text, x, y, width in items]
+
+    def test_any_scope_does_not_leak_onto_a_page(self):
+        names = {rule.name for rule in self.rules.for_scope("browser")}
+        self.assertNotIn("join-audio", names, "'any' means any Zoom window, not any window")
+        self.assertNotIn("consent", names)
+        self.assertIn("browser-meet-join", names)
+
+    def test_a_page_saying_continue_or_ok_is_not_clicked(self):
+        words = self.page(("Continue", 60, 300, 120), ("OK", 400, 300, 40))
+        self.assertIsNone(dialogs.pick(words, self.rules, scope="browser"))
+
+    def test_meet_join_now_is_clicked(self):
+        words = self.page(("Join", 700, 500, 70), ("now", 780, 500, 70))
+        click = dialogs.pick(words, self.rules, scope="browser")
+        self.assertIsNotNone(click)
+        assert click is not None
+        self.assertEqual(click.rule, "browser-meet-join")
+        self.assertEqual(click.label.lower(), "join now")
+
+    def test_demio_join_room_is_clicked(self):
+        words = self.page(("Join", 100, 300, 60), ("Room", 170, 300, 80))
+        click = dialogs.pick(words, self.rules, scope="browser")
+        self.assertIsNotNone(click)
+        assert click is not None
+        self.assertEqual(click.rule, "browser-demio-join")
+
+    def test_the_microphone_is_turned_off_before_joining(self):
+        words = self.page(
+            ("Turn", 60, 640, 50), ("off", 120, 640, 40), ("microphone", 170, 640, 140),
+        ) + self.page(("Join", 700, 640, 60), ("now", 770, 640, 60))
+        click = dialogs.pick(words, self.rules, scope="browser")
+        self.assertIsNotNone(click)
+        assert click is not None
+        self.assertEqual(click.rule, "browser-mute")
+
+    def test_a_denylisted_word_is_still_never_clicked(self):
+        words = self.page(("Leave", 60, 300, 80))
+        self.assertIsNone(dialogs.pick(words, self.rules, scope="browser"))
 
 
 if __name__ == "__main__":

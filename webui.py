@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 import invite
 import notify
+import platforms
 import postprocess
 import recurrence
 import teach
@@ -40,6 +41,7 @@ from store import (
     RunnerLock,
     ScheduleStore,
     StoreError,
+    clear_runs,
     read_runs,
     request_stop,
     runs_path,
@@ -251,13 +253,22 @@ def peek_payload(state: UiState) -> dict:
 
 
 def invite_payload(text: str) -> dict:
-    """What the invite parser understood, so the form can prefill from a paste."""
+    """What the invite parser understood, so the form can prefill from a paste.
+
+    Zoom's parser only knows meeting ids; a Demio or Meet link is already a URL, so it is handed back as-is and
+    the form's platform select stays on "auto".
+    """
     found = invite.parse(text)
+    platform = platforms.for_url(text)
+    url = found.url
+    if url is None and platform is not None and platform.kind == platforms.BROWSER:
+        url = text.strip()
     return {
-        "url": found.url,
+        "url": url,
         "meeting_id": found.meeting_id,
         "passcode": found.passcode,
-        "host": found.host,
+        "host": platforms.host_of(text) or found.host,
+        "platform": platform.id if platform else None,
     }
 
 
@@ -265,8 +276,15 @@ def validate_payload(payload: dict) -> dict:
     """Per-field validation for the add/edit form; no ``errors`` means every field is usable."""
     errors: dict[str, str] = {}
     url = str(payload.get("url") or "").strip()
-    if url and invite.parse(url).url is None:
-        errors["url"] = "no Zoom meeting ID or join link in that text"
+    try:
+        platform = platforms.resolve(payload.get("platform"), url) if url else None
+    except ValueError as exc:
+        errors["platform"] = str(exc)
+    else:
+        # A pasted Zoom invitation (a block of text, not a URL) is understood by the invite parser even when no
+        # platform can be read from the block itself.
+        if url and platform is None and invite.parse(url).url is None:
+            errors["url"] = "not a Zoom, Demio or Google Meet link"
     when = str(payload.get("when") or "").strip()
     if when:
         try:
@@ -381,6 +399,7 @@ def status_payload(state: UiState) -> dict:
         "default_output_dir": str(state.output_dir),
         "default_tz": DEFAULT_TZ,
         "default_email": default_email(state, store),
+        "default_name": store.setting("name") or "",
         "notify_url": store.setting("notify_url") or "",
         "calendar_url": store.setting("calendar_url") or "",
         "last_calendar_import": calendar_stamp(store.setting("last_calendar_import")),
@@ -780,6 +799,11 @@ class UiHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if not self._guard():
             return
+        if path == "/api/runs":
+            removed = clear_runs(self.state.schedule_path)
+            log.info("cleared %d run record(s)", removed)
+            self._send_json(200, {"removed": removed})
+            return
         prefix = "/api/entries/"
         if not path.startswith(prefix):
             self._send_json(404, {"error": "not found"})
@@ -856,6 +880,8 @@ class UiHandler(BaseHTTPRequestHandler):
         note = str(payload.get("note") or "").strip()
         output_dir = str(payload.get("output_dir") or "").strip() or None
         email = str(payload.get("email") or "").strip() or None
+        name = str(payload.get("name") or "").strip() or None
+        platform_id = str(payload.get("platform") or "").strip() or None
         repeat = (str(payload.get("repeat") or "").strip().lower() or None)
         if repeat in ("none", "once"):
             repeat = None
@@ -883,10 +909,12 @@ class UiHandler(BaseHTTPRequestHandler):
                 output_dir=output_dir,
                 note=note,
                 email=email,
+                name=name,
                 repeat=repeat,
                 rrule=rrule,
                 tz=tz,
                 mic=mic,
+                platform=platform_id,
             )
         except (ScheduleError, StoreError, ValueError) as exc:
             self._send_json(400, {"error": str(exc)})
@@ -896,7 +924,9 @@ class UiHandler(BaseHTTPRequestHandler):
     def _update_entry(self, entry_id: str, payload: dict) -> None:
         """Edit an existing entry. Only the supplied fields change; ``""`` clears an optional one."""
         fields: dict[str, object] = {}
-        for key in ("url", "note", "email", "output_dir", "tz", "rrule", "repeat", "mic"):
+        for key in (
+            "url", "note", "email", "name", "output_dir", "tz", "rrule", "repeat", "mic", "platform",
+        ):
             if key in payload:
                 fields[key] = payload[key]
         when = str(payload.get("when") or "").strip()
@@ -932,6 +962,9 @@ class UiHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": f"{address!r} is not an email address"})
                 return
             updated["email"] = address
+        if payload.get("name") is not None:
+            # Typed into registration walls; whitespace is collapsed so "First  Last" fills cleanly.
+            updated["name"] = " ".join(str(payload["name"]).split())
         for key, label in (("notify_url", "notification"), ("calendar_url", "calendar")):
             if payload.get(key) is None:
                 continue
@@ -958,6 +991,7 @@ class UiHandler(BaseHTTPRequestHandler):
             {
                 "output_dir": str(output_dir_for(self.state, store)),
                 "email": default_email(self.state, store),
+                "name": store.setting("name") or "",
                 "notify_url": store.setting("notify_url") or "",
                 "calendar_url": store.setting("calendar_url") or "",
                 "updated": sorted(updated),

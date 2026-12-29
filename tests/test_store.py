@@ -423,3 +423,109 @@ class InviteNormalisationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlatformTests(unittest.TestCase):
+    """The platform is stored on the entry, so the runner does not depend on a link keeping its host."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "schedule.json"
+
+    def test_the_platform_is_detected_from_the_link(self):
+        store = ScheduleStore(self.path)
+        zoom = store.add(url="https://zoom.us/j/1", start_at="2026-11-09 18:30")
+        demio = store.add(url="https://my.demio.com/ref/AbCd", start_at="2026-11-09 18:30")
+        meet = store.add(url="https://meet.google.com/abc-defg-hij", start_at="2026-11-09 18:30")
+        self.assertEqual(zoom.platform, "zoom")
+        self.assertEqual(demio.platform, "demio")
+        self.assertEqual(meet.platform, "meet")
+
+    def test_an_unrecognised_host_stores_nothing_and_an_explicit_id_is_kept(self):
+        store = ScheduleStore(self.path)
+        unknown = store.add(url="https://example.com/webinar", start_at="2026-11-09 18:30")
+        self.assertIsNone(unknown.platform)
+        explicit = store.add(
+            url="https://webinars.example.com/join",
+            start_at="2026-11-09 18:30",
+            platform="demio",
+        )
+        self.assertEqual(explicit.platform, "demio")
+
+    def test_a_mismatched_platform_is_rejected(self):
+        store = ScheduleStore(self.path)
+        with self.assertRaises(ScheduleError):
+            store.add(
+                url="https://meet.google.com/abc-defg-hij",
+                start_at="2026-11-09 18:30",
+                platform="zoom",
+            )
+        with self.assertRaises(ScheduleError):
+            store.add(
+                url="https://zoom.us/j/1", start_at="2026-11-09 18:30", platform="demoi"
+            )
+
+    def test_editing_the_url_re_detects_the_platform(self):
+        store = ScheduleStore(self.path)
+        added = store.add(url="https://zoom.us/j/1", start_at="2026-11-09 18:30")
+        self.assertEqual(added.platform, "zoom")
+        store.update(added.id, url="https://meet.google.com/abc-defg-hij")
+        self.assertEqual(store.get(added.id).platform, "meet")
+
+    def test_editing_the_platform_alone_keeps_the_link(self):
+        store = ScheduleStore(self.path)
+        added = store.add(url="https://example.com/join", start_at="2026-11-09 18:30")
+        store.update(added.id, platform="demio")
+        self.assertEqual(store.get(added.id).platform, "demio")
+
+
+class BrowserLinkTests(unittest.TestCase):
+    """A browser link must never be rewritten into a Zoom one by the invite parser's bare-digit fallback."""
+
+    def test_a_hash_that_looks_like_a_meeting_id_is_kept(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = ScheduleStore(Path(temp) / "schedule.json")
+            url = "https://my.demio.com/ref/123456789"
+            added = store.add(url=url, start_at="2026-11-09 18:30")
+            self.assertEqual(added.url, url)
+            self.assertEqual(added.platform, "demio")
+
+    def test_a_pasted_zoom_invite_is_still_canonicalised(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = ScheduleStore(Path(temp) / "schedule.json")
+            added = store.add(
+                url="Join Zoom Meeting\nhttps://us06web.zoom.us/j/81234567890?pwd=abc",
+                start_at="2026-11-09 18:30",
+            )
+            self.assertEqual(added.url, "https://us06web.zoom.us/j/81234567890?pwd=abc")
+            self.assertEqual(added.platform, "zoom")
+
+
+class RegistrationNameTests(unittest.TestCase):
+    def test_the_registration_name_persists_and_is_normalised(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = ScheduleStore(Path(temp) / "schedule.json")
+            added = store.add(
+                url="https://my.demio.com/ref/AbCd", start_at="2026-11-09 18:30", name="  Ada   Lovelace "
+            )
+            self.assertEqual(store.get(added.id).name, "Ada Lovelace")
+            store.update(added.id, name="Ada King")
+            self.assertEqual(store.get(added.id).name, "Ada King")
+            store.update(added.id, name="")
+            self.assertIsNone(store.get(added.id).name)
+
+
+class ClearRunsTests(unittest.TestCase):
+    def test_clear_counts_and_removes_the_history_then_starts_empty(self):
+        with tempfile.TemporaryDirectory() as temp:
+            schedule = Path(temp) / "schedule.json"
+            schedule.write_text("{}", encoding="utf-8")
+            store_module.append_run(schedule, {"ts": "2026-12-29T10:00:00", "status": "done"})
+            store_module.append_run(schedule, {"ts": "2026-12-29T11:00:00", "status": "failed"})
+            self.assertEqual(store_module.clear_runs(schedule), 2)
+            self.assertFalse(store_module.runs_path(schedule).exists())
+            self.assertEqual(store_module.read_runs(schedule), [])
+            self.assertEqual(store_module.clear_runs(schedule), 0)
+            store_module.append_run(schedule, {"ts": "2026-12-29T12:00:00", "status": "done"})
+            self.assertEqual(len(store_module.read_runs(schedule)), 1)

@@ -1,4 +1,7 @@
-"""Session-wide Zoom dialog watcher: capture → read → decide → click → verify.
+"""Session-wide dialog watcher: capture → read → decide → click → verify.
+
+Scans Zoom's windows (role from the window class) or a browser platform's page (``scope="browser"``); both get the
+same located click, audit screenshots, verification read and ``needs_attention`` on anything unhandled.
 
 Replaces the old "press Enter and hope" path. Runs from before the meeting window appears until the recording
 stops, because consent/acknowledge dialogs can show up late.
@@ -24,6 +27,7 @@ from typing import Callable, Sequence
 
 import chat
 import dialogs
+import forms
 import ocr
 import window_manager
 import win_capture
@@ -31,6 +35,8 @@ import win_capture
 log = logging.getLogger(__name__)
 
 ALERT_AFTER = 6.0
+# A web page needs longer than a native dialog to render its join button before "nothing to click" means something.
+BROWSER_ALERT_AFTER = 25.0
 VERIFY_DELAY = 0.45
 POLL_INTERVAL = 0.7
 # Windows worth OCR'd: anything smaller is a tooltip or a zero-size proxy window.
@@ -75,13 +81,17 @@ class DialogWatcher:
     verify_delay: float = VERIFY_DELAY
     dry_run: bool = False
     process_name: str = window_manager.ZOOM_PROCESS
+    # Rule scope of the scanned windows. None = derive from the window class (Zoom); a browser platform passes
+    # "browser" because every Chromium window has the same class and none of Zoom's class facts apply.
+    scope: str | None = None
     shots_dir: Path | None = None
     on_alert: Callable[[WatcherAlert], None] | None = None
     grab: Callable[[int], win_capture.Capture | None] = win_capture.grab
     read_words: Callable[[object], list[ocr.Word]] = ocr.words
     click: Callable[[int, int], None] = window_manager.click_at
     alive: Callable[[int], bool] = window_manager.is_alive
-    focus: Callable[[int], None] = window_manager.force_foreground
+    focus: Callable[[int], bool] = window_manager.bring_to_front
+    foreground: Callable[[int], bool] = window_manager.is_foreground
     email: str | None = None
     type_text: Callable[[str], None] = window_manager.type_text
     clear: Callable[[], None] = window_manager.clear_field
@@ -90,6 +100,10 @@ class DialogWatcher:
     # In-meeting chat: None disables it (probe, tests). The session enables it with rules.json -> "chat".
     chat_config: chat.ChatConfig | None = None
     chat_log: chat.ChatLog | None = None
+    # Registration wall (browser platforms only): labels from rules.json -> "registration", identity from the
+    # entry/settings. None disables it, which is how Zoom sessions and tests keep the page untouched.
+    registration: forms.Registration | None = None
+    identity: forms.Identity | None = None
     stats: Stats = field(default_factory=Stats)
     logbook: dialogs.ClickLog = field(default_factory=dialogs.ClickLog)
     alerts: list[WatcherAlert] = field(default_factory=list)
@@ -103,6 +117,7 @@ class DialogWatcher:
     # hwnd -> signature already reported. Without it an unchanged unknown dialog re-alerted (and re-screenshotted)
     # every alert_after seconds: 346 PNGs / 18 MB in 20 minutes on the 2026-11-15 prejoin window.
     _alerted: dict[int, str] = field(default_factory=dict, repr=False)
+    _raise_warned: set[int] = field(default_factory=set, repr=False)
     _typed: dict[int, int] = field(default_factory=dict, repr=False)
     _email_warned: bool = field(default=False, repr=False)
     _chat_opens: int = field(default=0, repr=False)
@@ -112,6 +127,10 @@ class DialogWatcher:
     _chat_write_warned: bool = field(default=False, repr=False)
     # hwnd -> signature whose "new messages" indicator was already clicked, so a misread label cannot loop.
     _chat_scroll_seen: dict[int, str] = field(default_factory=dict, repr=False)
+    # hwnd -> when a browser page was first seen without a matching control (alerted once per window).
+    _page_since: dict[int, float] = field(default_factory=dict, repr=False)
+    # hwnd -> registration progress (filled fields, attempts, whether the form was submitted).
+    _forms: dict[int, forms.State] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.rules is None:
@@ -136,8 +155,32 @@ class DialogWatcher:
             performed += self._inspect(window, now)
         return performed
 
+    def _raise(self, window: window_manager.WindowInfo) -> bool:
+        """Bring *window* to the foreground and prove it before an absolute click.
+
+        A synthetic click lands on whatever is topmost at that point. Windows may refuse a foreground request,
+        so retry once; if it still is not foreground, do not click at all — clicking anyway would hit the
+        covering window and only the verification read would notice (2026-12-08: Join clicked at the right box,
+        nothing happened, exit 4 after the 300 s join timeout).
+        """
+        for attempt in range(2):
+            self.focus(window.hwnd)
+            self.sleep(0.08 if attempt == 0 else 0.25)
+            if self.foreground(window.hwnd):
+                self._raise_warned.discard(window.hwnd)
+                return True
+        if window.hwnd not in self._raise_warned:
+            self._raise_warned.add(window.hwnd)
+            log.warning(
+                "not clicking in %s %r: it did not become the foreground window "
+                "(a synthetic click would hit whatever is on top)",
+                window.cls,
+                window.title,
+            )
+        return False
+
     def _inspect(self, window: window_manager.WindowInfo, now: float) -> int:
-        scope = dialogs.scope_for_class(window.cls)
+        scope = self.scope or dialogs.scope_for_class(window.cls)
         if scope == "other":
             return 0
         title = (window.title or "").strip()
@@ -159,7 +202,11 @@ class DialogWatcher:
 
         click = dialogs.pick(words, self.rules, scope=scope, log=self.logbook)
         if click is None:
-            if words and scope in ("dialog", "prejoin"):
+            if scope == "browser":
+                if self._registration(window, words, capture, signature):
+                    return 1
+                self._alert_page(window, now, words, capture)
+            elif words and scope in ("dialog", "prejoin"):
                 self._maybe_alert(window, signature, words, now, capture)
             else:
                 self._unmatched.pop(window.hwnd, None)
@@ -179,11 +226,11 @@ class DialogWatcher:
 
         x, y = capture.to_screen(click.x, click.y)
         self._shot(window, "before", capture.image)
-        # A synthetic click at absolute coordinates lands on whatever is on top at that point, so the dialog has to
-        # be raised first — otherwise the click silently goes to the meeting window underneath (seen live with the
-        # "Leave & join" dialog, and caught by the verification step).
-        self.focus(window.hwnd)
-        self.sleep(0.08)
+        # A synthetic click at absolute coordinates lands on whatever is on top at that point. Raise the dialog
+        # and prove it is foreground; clicking anyway would send the event to the covering window.
+        if not self._raise(window):
+            self._unmatched.pop(window.hwnd, None)
+            return 0
         log.info(
             "clicking %r in %s (%r) at (%d, %d) rule=%s score=%.2f",
             click.label,
@@ -199,6 +246,8 @@ class DialogWatcher:
         self.stats.clicks += 1
         self._unmatched.pop(window.hwnd, None)
 
+        self._page_since.pop(window.hwnd, None)
+        self._alerted.pop(window.hwnd, None)
         if self._verify(window.hwnd, signature):
             self.stats.verified += 1
             log.info("click verified: %s changed", window.cls)
@@ -297,8 +346,8 @@ class DialogWatcher:
 
         x, y = capture.to_screen(target.x, target.y)
         self._shot(window, "before", capture.image)
-        self.focus(window.hwnd)
-        self.sleep(0.08)
+        if not self._raise(window):
+            return 0
         log.info(
             "clicking %r in %s (%r) at (%d, %d) to %s",
             target.label,
@@ -379,7 +428,8 @@ class DialogWatcher:
         # A synthetic click hits whatever is on top at that point, not this window: without raising the prompt first
         # the field never took focus and the keystrokes went to another window. That is exactly how the 09:00 run
         # produced "email entry not confirmed" twice and then clicked a disabled Join (2026-11-16).
-        self.focus(window.hwnd)
+        if not self._raise(window):
+            return True
         self.sleep(0.15)
         self.click(x, y)
         # CEF needs a moment to move focus into the field; typing 250 ms after the click landed in nothing.
@@ -426,7 +476,176 @@ class DialogWatcher:
         return False
 
 
+    # -- registration wall --------------------------------------------------
+    def _registration(
+        self,
+        window: window_manager.WindowInfo,
+        words: Sequence[ocr.Word],
+        capture: win_capture.Capture,
+        signature: str,
+    ) -> bool:
+        """Fill or submit a registration form when there is one. Returns whether an effect was performed."""
+        if self.registration is None or not self.registration.enabled:
+            return False
+        state = self._forms.setdefault(window.hwnd, forms.State())
+        deny = self.rules.deny if self.rules is not None else dialogs.DEFAULT_DENY
+        step = forms.decide(words, self.registration, self.identity, state, deny=deny)
+        if isinstance(step, forms.Blocked):
+            self._form_blocked(window, capture, step.reason)
+            return False
+        if isinstance(step, forms.Fill):
+            self._fill_field(window, capture, step, state)
+            return True
+        if isinstance(step, (forms.Submit, forms.Open)):
+            self._click_registration(window, capture, step, state, signature)
+            return True
+        return False
+
+    def _fill_field(
+        self,
+        window: window_manager.WindowInfo,
+        capture: win_capture.Capture,
+        step: forms.Fill,
+        state: forms.State,
+    ) -> None:
+        """Click one located field, type the value, then prove it landed on that field's line."""
+        x, y = capture.to_screen(step.click.x, step.click.y)
+        self._shot(window, f"before-{step.kind}", capture.image)
+        self._page_since.pop(window.hwnd, None)
+        log.info(
+            "registration: typing the %s into the %s field at (%d, %d)",
+            step.kind,
+            step.kind,
+            x,
+            y,
+        )
+        if not self._raise(window):
+            state.attempts[step.kind] = step.attempt + 1
+            return
+        self.sleep(0.15)
+        self.click(x, y)
+        self.stats.clicks += 1
+        # CEF needs a moment to move focus into the field; the second attempt waits longer after the first failed.
+        self.sleep(0.5 if step.attempt == 0 else 0.8)
+        self.clear()
+        self.sleep(0.1)
+        self.type_text(step.value)
+        self.sleep(0.6)
+
+        after = self.grab(window.hwnd)
+        landed = False
+        if after is not None:
+            self._shot_hwnd(window.hwnd, f"after-{step.kind}", after.image)
+            landed = forms.shows_value(
+                self.read_words(after.image), step.click.box.center[1], step.value
+            )
+        if landed:
+            state.filled[step.kind] = step.value
+            state.attempts.pop(step.kind, None)
+            log.info("registration: %s field confirmed", step.kind)
+        else:
+            state.attempts[step.kind] = step.attempt + 1
+            log.warning(
+                "registration: the %s field did not take the value (attempt %d)",
+                step.kind,
+                step.attempt + 1,
+            )
+
+    def _click_registration(
+        self,
+        window: window_manager.WindowInfo,
+        capture: win_capture.Capture,
+        step: forms.Submit | forms.Open,
+        state: forms.State,
+        signature: str,
+    ) -> None:
+        """Click the located Register/Submit control; a submit only counts once the page has changed."""
+        x, y = capture.to_screen(step.click.x, step.click.y)
+        self._shot(window, "before-register", capture.image)
+        if isinstance(step, forms.Open):
+            # One navigation per window, even if the click could not be verified: clicking again would be a
+            # second registration attempt on a page that may already have moved on.
+            state.opened = True
+        else:
+            state.submit_attempts += 1
+        log.info("registration: clicking %r at (%d, %d)", step.click.label, x, y)
+        if not self._raise(window):
+            return
+        self.click(x, y)
+        self.stats.clicks += 1
+        if self._verify(window.hwnd, signature):
+            if isinstance(step, forms.Submit):
+                state.submitted = True
+            log.info("registration: %r clicked and the page changed", step.click.label)
+        else:
+            log.warning("registration: %r did not change the page", step.click.label)
+
+    def _form_blocked(
+        self,
+        window: window_manager.WindowInfo,
+        capture: win_capture.Capture,
+        reason: str,
+    ) -> None:
+        """One alert per window, and it also silences the generic "no join control" alert for that window."""
+        if self._alerted.get(window.hwnd) == "registration":
+            return
+        self._alerted[window.hwnd] = "registration"
+        shot = self._shot(window, "registration", capture.image)
+        alert = WatcherAlert(
+            hwnd=window.hwnd,
+            cls=window.cls,
+            title=window.title,
+            text=reason,
+            since=time.monotonic(),
+            screenshot=shot,
+        )
+        self.alerts.append(alert)
+        self.stats.alerts += 1
+        log.warning("needs_attention: registration wall: %s", reason)
+        if self.on_alert is not None:
+            try:
+                self.on_alert(alert)
+            except Exception as exc:  # pragma: no cover - callback is caller's code
+                log.error("alert callback failed: %s", exc)
+
     # -- alerts -------------------------------------------------------------
+    def _alert_page(
+        self,
+        window: window_manager.WindowInfo,
+        now: float,
+        words: Sequence[ocr.Word],
+        capture: win_capture.Capture,
+    ) -> None:
+        """One alert when a browser page shows no join/mute control for a while.
+
+        A page is text, so the Zoom "unknown dialog" rule (alert once the *same* text has sat there) cannot apply:
+        the text changes as the webinar runs. What matters is that the recorder found nothing to click on the page
+        it opened — a login wall, a registration form, a meeting that already ended — and that must not stay a
+        silent recording of a page nobody joined.
+        """
+        first = self._page_since.setdefault(window.hwnd, now)
+        if window.hwnd in self._alerted or now - first < max(self.alert_after, BROWSER_ALERT_AFTER):
+            return
+        self._alerted[window.hwnd] = "browser"
+        text = (dialogs.signature(words) or "")[:400]
+        shot = self._shot(window, "unknown", capture.image)
+        alert = WatcherAlert(
+            hwnd=window.hwnd, cls=window.cls, title=window.title, text=text, since=first,
+            screenshot=shot,
+        )
+        self.alerts.append(alert)
+        self.stats.alerts += 1
+        log.warning(
+            "needs_attention: %.0fs on %r without a join/mute control; not clicking (labels: rules.json -> browser)",
+            now - first,
+            window.title,
+        )
+        if self.on_alert is not None:
+            try:
+                self.on_alert(alert)
+            except Exception as exc:  # pragma: no cover - callback is caller's code
+                log.error("alert callback failed: %s", exc)
+
     def _maybe_alert(
         self,
         window: window_manager.WindowInfo,
