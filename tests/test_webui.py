@@ -53,7 +53,9 @@ class WebUiTests(unittest.TestCase):
     def test_serves_the_calendar_page(self):
         status, body = self.request("/")
         self.assertEqual(status, 200)
-        self.assertIn("Add calendar event", body)
+        self.assertIn("Add event", body)
+        self.assertIn('id="hero"', body)
+        self.assertIn('data-tab="calendar"', body)
         self.assertIn("/api/status", body)
 
     def test_add_list_and_delete_entry(self):

@@ -39,12 +39,33 @@
            padding: 16px 22px; border-bottom: 1px solid var(--border); background: var(--surface); }
   h1 { font-size: 17px; margin: 0 8px 0 0; font-weight: 650; }
   h2 { font-size: 14px; margin: 0 0 12px; font-weight: 600; }
-  main { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 18px;
-         align-items: start;
+  main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px;
          padding: 18px 22px 30px; }
-  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .cal-layout { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 18px;
+                align-items: start; }
+  @media (max-width: 860px) { .cal-layout { grid-template-columns: 1fr; } }
+  .stack { display: grid; gap: 18px; align-content: start; }
+  .tabpanel { display: grid; gap: 18px; }
   .card { background: var(--surface); border: 1px solid var(--border);
           border-radius: 10px; padding: 16px; }
+  .hero { display: flex; gap: 16px; align-items: center; justify-content: space-between;
+          flex-wrap: wrap; }
+  .hero h2 { font-size: 20px; margin: 0 0 3px; }
+  .eyebrow { margin: 0 0 6px; font-size: 11px; letter-spacing: .05em; text-transform: uppercase;
+             color: var(--muted); }
+  .hero-meta { margin: 0; color: var(--muted); font-size: 13px; }
+  .tabs { display: flex; gap: 18px; border-bottom: 1px solid var(--border); }
+  .tab { background: none; border: none; border-bottom: 2px solid transparent; border-radius: 0;
+         padding: 9px 2px; color: var(--muted); font-size: 13px; }
+  .tab:hover { color: var(--fg); border-bottom-color: var(--border); }
+  .tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+  .menu-wrap { position: relative; margin-left: auto; }
+  .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 6; background: var(--surface);
+          border: 1px solid var(--border); border-radius: 8px; padding: 4px;
+          box-shadow: 0 8px 24px #0004; }
+  .menu button { border: none; background: none; color: var(--err); padding: 7px 10px; white-space: nowrap; }
+  #f-more { display: grid; gap: 10px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .add-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   #chips { display: flex; gap: 8px; flex-wrap: wrap; margin-right: auto; }
   .chip { border: 1px solid var(--border); border-radius: 999px;
           padding: 3px 10px; font-size: 12px; color: var(--muted); }
@@ -81,7 +102,7 @@
   [hidden] { display: none !important; }
   .card.wide { grid-column: 1 / -1; }
   #out-form { justify-items: start; }
-  .settings-row { grid-template-columns: 1fr 1fr; }
+  .settings-row { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
   #out-form button { justify-self: start; }
   code { font-size: 11px; background: var(--bg); border: 1px solid var(--border);
          border-radius: 4px; padding: 0 4px; }
@@ -179,14 +200,10 @@
   <div id="chips">
     <span class="chip" id="chip-runner">runner: <b>?</b></span>
     <span class="chip" id="chip-obs">OBS: <b>?</b></span>
-    <span class="chip" id="chip-next">next: <b>?</b></span>
-    <span class="chip" id="chip-eta"></span>
     <span class="chip" id="chip-rec">recording: <b id="chip-rec-name">none</b><span id="chip-rec-time"></span></span>
   </div>
   <div class="actions">
-    <button id="btn-start" class="primary">Start runner</button>
-    <button id="btn-stop">Stop runner</button>
-    <button id="btn-peek" title="Screenshot OBS's program scene">Peek</button>
+    <button id="btn-runner" class="primary">Start runner</button>
   </div>
 </header>
 
@@ -196,6 +213,31 @@
 </div>
 
 <main id="main">
+  <section class="card hero" id="hero">
+    <div>
+      <p class="eyebrow" id="hero-eyebrow">Next recording</p>
+      <h2 id="hero-title">Loading…</h2>
+      <p class="hero-meta"><span id="hero-when"></span><span id="hero-eta"></span><span id="hero-extra"></span></p>
+    </div>
+    <div class="actions">
+      <button type="button" id="hero-record" hidden>Record now</button>
+      <button type="button" id="hero-edit" hidden>Edit</button>
+      <button type="button" id="hero-add" hidden>Add event</button>
+      <button type="button" id="hero-peek" title="Screenshot OBS's program scene">Peek</button>
+    </div>
+  </section>
+
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button class="tab" id="tabbtn-calendar" role="tab" aria-selected="true"
+      aria-controls="tab-calendar" data-tab="calendar">Calendar</button>
+    <button class="tab" id="tabbtn-runs" role="tab" aria-selected="false"
+      aria-controls="tab-runs" data-tab="runs">Runs</button>
+    <button class="tab" id="tabbtn-admin" role="tab" aria-selected="false"
+      aria-controls="tab-admin" data-tab="admin">Settings &amp; rules</button>
+  </nav>
+
+  <section class="tabpanel" id="tab-calendar" role="tabpanel" aria-labelledby="tabbtn-calendar">
+    <div class="cal-layout">
   <section class="card">
     <div class="cal-head">
       <button id="cal-prev" aria-label="previous month">‹</button>
@@ -206,21 +248,24 @@
     <div class="cal-grid" id="cal-grid"></div>
   </section>
 
-  <section class="card">
-    <h2>Add calendar event</h2>
+  <section class="card" id="add-card">
+    <h2>Add event</h2>
     <form id="add-form">
       <div class="row">
         <label>Date <input type="date" id="f-date" required></label>
         <label>Time <input type="time" id="f-time" required></label>
       </div>
       <p class="hint" id="f-past" hidden></p>
-      <label>Paste an invitation
-        <input type="text" id="f-invite" placeholder="link, or 'Meeting ID: … Passcode: …'" spellcheck="false">
+      <label>Meeting link
+        <input type="text" id="f-url" placeholder="Zoom invite or link, Demio link, Google Meet link" required>
+        <span class="field-error" id="err-url"></span>
       </label>
-      <div class="actions">
-        <button type="button" id="btn-invite">Read invite</button>
-        <span class="hint" id="f-invite-info"></span>
+      <div class="add-actions">
+        <button type="submit" class="primary" id="btn-save">Add event</button>
+        <button type="button" id="btn-cancel" hidden>Cancel edit</button>
+        <button type="button" id="btn-more" aria-expanded="false" aria-controls="f-more">More options</button>
       </div>
+      <div id="f-more" hidden>
       <label>Platform
         <select id="f-platform">
           <option value="">auto (from the link)</option>
@@ -230,11 +275,14 @@
         </select>
         <span class="field-error" id="err-platform"></span>
       </label>
-      <label>Meeting link
-        <input type="text" id="f-url" placeholder="https://us06web.zoom.us/j/8509…, https://my.demio.com/ref/… or https://meet.google.com/abc-defg-hij" required>
-        <span class="field-error" id="err-url"></span>
-      </label>
       <label>Note <input type="text" id="f-note" placeholder="optional"></label>
+      <label>Paste an invitation
+        <input type="text" id="f-invite" placeholder="link, or 'Meeting ID: … Passcode: …'" spellcheck="false">
+      </label>
+      <div class="actions">
+        <button type="button" id="btn-invite">Read invite</button>
+        <span class="hint" id="f-invite-info"></span>
+      </div>
       <div class="row tz-row">
         <label>Repeats
           <select id="f-freq">
@@ -315,17 +363,15 @@
         (Demio, Google Meet pages) — nothing is submitted until every field is verified.</p>
       <label class="checkline"><input type="checkbox" id="f-mic"> Also record my microphone
         (remote audio is recorded either way)</label>
-      <div class="actions">
-        <button type="submit" class="primary" id="btn-save">Add event</button>
-        <button type="button" id="btn-cancel" hidden>Cancel edit</button>
       </div>
     </form>
     <p class="hint">Adding an event schedules it; the runner must be running for a
       recording to happen. It waits for future events and records each one until the
-      Zoom meeting window closes.</p>
+      meeting window closes.</p>
   </section>
+  </div>
 
-  <section class="card wide entries">
+  <section class="card entries" id="schedule-card">
     <div class="entries-head">
       <h2>Schedule</h2>
       <label><input type="checkbox" id="show-all"> show finished</label>
@@ -339,12 +385,22 @@
     </table>
     <div class="empty" id="empty" hidden>Nothing scheduled.</div>
   </section>
+  </section>
 
-  <section class="card wide" id="runs-card">
+  <section class="tabpanel" id="tab-runs" role="tabpanel" aria-labelledby="tabbtn-runs" hidden>
+  <section class="card" id="runs-card">
     <div class="entries-head">
       <h2>Recent runs</h2>
       <span class="hint" id="runs-path"></span>
-      <button type="button" id="btn-clear-runs" title="Delete logs/runs.jsonl">Clear</button>
+      <span class="hint" id="runs-count"></span>
+      <button type="button" id="btn-all-runs" hidden>All runs</button>
+      <div class="menu-wrap">
+        <button type="button" id="runs-menu" aria-haspopup="true" aria-expanded="false"
+          aria-controls="runs-menu-panel" title="More">⋯</button>
+        <div class="menu" id="runs-menu-panel" hidden>
+          <button type="button" id="btn-clear-runs">Clear history…</button>
+        </div>
+      </div>
     </div>
     <table class="runs-table">
       <caption class="sr-only">Recent recording runs</caption>
@@ -355,8 +411,11 @@
     </table>
     <div class="empty" id="runs-empty" hidden>No runs recorded yet.</div>
   </section>
+  </section>
 
-  <section class="card wide" id="settings-card">
+  <section class="tabpanel" id="tab-admin" role="tabpanel" aria-labelledby="tabbtn-admin" hidden>
+  <div class="stack">
+  <section class="card" id="settings-card">
     <h2>Settings</h2>
     <form id="out-form">
       <div class="row settings-row">
@@ -392,7 +451,7 @@
     <p class="hint" id="calendar-last"></p>
   </section>
 
-  <section class="card wide" id="teach-card">
+  <section class="card" id="teach-card">
     <h2>Teach a dialog</h2>
     <p class="hint">Screenshots the watcher took when a Zoom dialog was not recognised. Type the button you
       recognise, pick where it belongs, and the rule is appended to <code>rules.json</code> — the recorder never
@@ -402,7 +461,7 @@
     <div id="rules-list"><p class="hint">Loading rules…</p></div>
   </section>
 
-  <section class="card wide" id="log-card">
+  <section class="card" id="log-card">
     <div class="entries-head">
       <h2>Runner log</h2>
       <label><input type="checkbox" id="log-follow" checked> follow</label>
@@ -415,6 +474,8 @@
         <button type="button" id="log-download">Download</button>
       </div>
     <pre id="log-pre">run the runner to see activity here.</pre>
+  </section>
+  </div>
   </section>
 </main>
 
@@ -491,18 +552,23 @@ function fmtEta(ms) {
   return `${secs}s`;
 }
 
+const PLATFORM_LABEL = { zoom: "Zoom", demio: "Demio", meet: "Google Meet" };
+
 function updateEta() {
   const next = snapshot && snapshot.next;
+  const eta = $("hero-eta");
   if (!next) {
-    $("chip-eta").textContent = "";
+    eta.textContent = "";
+    eta.hidden = true;
   } else {
+    eta.hidden = false;
     const p = parseStart(next.next_local || next.start);
     if (!p) {
-      $("chip-eta").textContent = "";
+      eta.textContent = "";
     } else {
       const target = new Date(p.y, p.mo - 1, p.d, p.h, p.mi);
       const ms = target - Date.now();
-      $("chip-eta").textContent = ms > 0 ? `in ${fmtEta(ms)}` : "due now";
+      eta.textContent = ms > 0 ? ` · in ${fmtEta(ms)}` : " · due now";
     }
   }
   const started = snapshot && snapshot.recording && snapshot.recording.started;
@@ -513,31 +579,101 @@ function updateEta() {
 
 function renderChips() {
   const pid = snapshot.runner_pid;
-  const running = snapshot.recording;
   const needed = !!snapshot.runner_needed;
   $("chip-runner").classList.toggle("bad", needed);
   $("chip-runner").title = needed
     ? "Nothing is running to record the next event. Press Start runner, or register the watchdog: main.py install --restart-on-failure --watchdog"
-    : "";
-  $("chip-runner").innerHTML = `runner: <b>${pid ? "pid " + pid : needed ? "needed" : "stopped"}</b>`;
+    : pid
+      ? `pid ${pid}`
+      : "";
+  $("chip-runner").innerHTML = `runner: <b>${pid ? "running" : needed ? "needed" : "stopped"}</b>`;
   $("chip-obs").innerHTML = `OBS: <b>${snapshot.obs_reachable ? "reachable" : "unreachable"}</b>`;
   $("chip-obs").title = snapshot.obs_reachable
     ? ""
     : "Start OBS Studio and enable Tools → WebSocket Server Settings (port " + snapshot.obs_port + ").";
-  const next = snapshot.next;
-  $("chip-next").innerHTML = next
-    ? `next: <b>${next.next_local || next.start}</b>`
-    : "next: <b>nothing pending</b>";
-  if (next && next.tz && next.start_local !== (next.next_local || next.start)) {
-    $("chip-next").title = `${next.start} ${next.tz} · your time ${next.start_local}`;
-  } else {
-    $("chip-next").title = "";
-  }
-  $("chip-rec-name").textContent = running ? (running.note || running.url) : "none";
-  $("btn-start").disabled = !!pid;
-  $("btn-stop").disabled = !pid;
-  $("btn-peek").disabled = !snapshot.obs_reachable;
+  $("chip-rec-name").textContent = snapshot.recording
+    ? (snapshot.recording.note || snapshot.recording.url)
+    : "none";
+  const runner = $("btn-runner");
+  runner.textContent = pid ? "Stop runner" : "Start runner";
+  runner.classList.toggle("primary", !pid);
+  runner.title = pid
+    ? "Stop after the current step (OBS is stopped cleanly)"
+    : "Start the resident runner";
   updateEta();
+}
+
+// The hero answers the daily question: what records next, when, does it work, and what did the last one do.
+function renderHero() {
+  if (!snapshot) return;
+  const running = snapshot.recording;
+  const next = snapshot.next;
+  const entry = running || next;
+  const record = $("hero-record");
+  const edit = $("hero-edit");
+  const add = $("hero-add");
+  $("hero-peek").disabled = !snapshot.obs_reachable;
+  if (!entry) {
+    $("hero-eyebrow").textContent = "Schedule";
+    $("hero-title").textContent = "Nothing scheduled";
+    $("hero-when").textContent = "Add an event — the runner records it automatically when it starts.";
+    $("hero-eta").textContent = "";
+    $("hero-eta").hidden = true;
+    $("hero-extra").textContent = "";
+    record.hidden = true;
+    edit.hidden = true;
+    add.hidden = false;
+    return;
+  }
+  add.hidden = true;
+  const start = entry.next_local || entry.start_local || entry.start || "";
+  const platform = PLATFORM_LABEL[entry.platform] || entry.platform || "";
+  $("hero-eyebrow").textContent = running ? "Recording now" : "Next recording";
+  $("hero-title").textContent = entry.note || entry.url || "Untitled event";
+  $("hero-when").textContent = [start, platform].filter(Boolean).join(" · ");
+  const repeating = !!(entry.rrule || entry.repeat);
+  record.hidden = !!running || repeating;
+  record.disabled = !!running || repeating;
+  record.title = repeating ? "A repeating entry cannot be started on demand; edit its start instead" : "";
+  edit.hidden = !!running;
+  const last = lastRuns.find((run) => run.entry === entry.id);
+  if (running) {
+    $("hero-extra").textContent = " · recording";
+  } else if (last) {
+    $("hero-extra").textContent =
+      ` · last run ${last.status || "?"} ${String(last.ts || "").replace("T", " ")}`;
+  } else {
+    $("hero-extra").textContent = " · no runs yet";
+  }
+  updateEta();
+}
+
+function showTab(name, persist = true) {
+  const valid = ["calendar", "runs", "admin"].includes(name) ? name : "calendar";
+  for (const button of document.querySelectorAll(".tab")) {
+    const on = button.dataset.tab === valid;
+    button.setAttribute("aria-selected", String(on));
+    button.tabIndex = on ? 0 : -1;
+  }
+  for (const panel of document.querySelectorAll(".tabpanel")) {
+    panel.hidden = panel.id !== `tab-${valid}`;
+  }
+  if (persist) localStorage.setItem("zoom-recorder-tab", valid);
+}
+
+function openMore(open) {
+  const more = $("f-more");
+  const button = $("btn-more");
+  if (!more || !button) return;
+  more.hidden = !open;
+  button.setAttribute("aria-expanded", String(!!open));
+  button.textContent = open ? "Fewer options" : "More options";
+}
+
+function openAddForm() {
+  showTab("calendar");
+  scrollTo($("add-card"));
+  $("f-url").focus();
 }
 
 // Occurrences per "YYYY-MM", from the server (the RRULE maths lives in recurrence.py, not here). Cleared whenever
@@ -772,13 +908,6 @@ function renderEntries() {
     remove.setAttribute("aria-label", `Remove ${context}`);
     remove.addEventListener("click", () => removeEntry(entry.id));
     actions.append(edit, duplicate, details, remove);
-    if (entry.status === "pending" && !entry.rrule && !entry.repeat) {
-      const now = document.createElement("button");
-      now.textContent = "Record now";
-      now.setAttribute("aria-label", `Record ${context} now`);
-      now.addEventListener("click", () => recordNow(entry));
-      actions.append(now);
-    }
 
     tr.append(when, status, note, link, file, actions);
     rows.appendChild(tr);
@@ -879,7 +1008,8 @@ async function refresh() {
     applyDefaultTz();
     renderLog();
     renderTeach();
-    renderRuns();
+    await renderRuns();
+    renderHero();
     renderRules();
     clearError();
   } catch (err) {
@@ -906,6 +1036,7 @@ function exitEdit() {
   document.querySelectorAll(".wd").forEach((box) => { box.checked = false; });
   $("f-end").value = "never";
   $("f-until").value = "";
+  openMore(false);
   updateRepeatUI();
 }
 
@@ -941,6 +1072,9 @@ function startEdit(entry) {
   $("btn-save").textContent = "Save changes";
   $("btn-cancel").hidden = false;
   updateRepeatUI();
+  showTab("calendar");
+  openMore(true);
+  scrollTo($("add-card"));
   $("f-url").focus();
   toast(`editing ${entry.start} — Save changes or Cancel`);
 }
@@ -1227,6 +1361,7 @@ $("add-form").addEventListener("submit", async (event) => {
     $("f-mic").checked = false;
     $("f-folder").value = "";
     formDirty = false;
+    openMore(false);
     updatePastWarning();
     toast("event added");
     await refresh();
@@ -1287,15 +1422,35 @@ $("out-form").addEventListener("submit", async (event) => {
   }
 });
 
-$("btn-start").addEventListener("click", async () => {
-  try { await api("/api/runner/start", { method: "POST", body: "{}" }); await refresh(); }
-  catch (err) { toast(err.message, true); }
+$("btn-runner").addEventListener("click", async () => {
+  const running = snapshot && snapshot.runner_pid;
+  try {
+    await api(running ? "/api/runner/stop" : "/api/runner/start", { method: "POST", body: "{}" });
+    await refresh();
+  } catch (err) { toast(err.message, true); }
 });
 
-$("btn-stop").addEventListener("click", async () => {
-  try { await api("/api/runner/stop", { method: "POST", body: "{}" }); await refresh(); }
-  catch (err) { toast(err.message, true); }
+$("btn-more").addEventListener("click", () => openMore($("f-more").hidden));
+$("hero-add").addEventListener("click", openAddForm);
+$("hero-edit").addEventListener("click", () => {
+  if (snapshot && snapshot.next) startEdit(snapshot.next);
 });
+$("hero-record").addEventListener("click", () => {
+  const entry = snapshot && snapshot.next;
+  if (entry) recordNow(entry);
+});
+for (const button of document.querySelectorAll(".tab")) {
+  button.addEventListener("click", () => showTab(button.dataset.tab));
+  button.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const tabs = [...document.querySelectorAll(".tab")];
+    const index = tabs.indexOf(button);
+    const next = tabs[(index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+    showTab(next.dataset.tab);
+    next.focus();
+  });
+}
 
 $("cal-prev").addEventListener("click", () => { view.setMonth(view.getMonth() - 1); renderCalendar(true); });
 $("cal-next").addEventListener("click", () => { view.setMonth(view.getMonth() + 1); renderCalendar(true); });
@@ -1306,6 +1461,7 @@ let formDirty = false;
 let lastRuns = [];
 let rulesKey = "";
 let runsKey = "";
+let runsExpanded = false;
 let logPaused = false;
 const ERROR_FOR = {
   url: "err-url", tz: "err-tz", folder: "err-folder", email: "err-email", platform: "err-platform",
@@ -1426,19 +1582,45 @@ async function renderRuns() {
     const data = await api("/api/runs?limit=20");
     lastRuns = data.runs || [];
     $("runs-path").textContent = data.file || "";
-    const signature = JSON.stringify(
-      lastRuns.map((run) => [run.ts, run.status, run.path, run.report, run.chat, run.size])
-    );
+    const shown = runsExpanded ? lastRuns : lastRuns.slice(0, 5);
+    $("runs-count").textContent = lastRuns.length > 5 ? `${shown.length} of ${lastRuns.length}` : "";
+    const all = $("btn-all-runs");
+    all.hidden = lastRuns.length <= 5;
+    all.textContent = runsExpanded ? "Show latest 5" : `All ${lastRuns.length} runs`;
+    const signature = JSON.stringify([
+      runsExpanded,
+      ...lastRuns.map((run) => [run.ts, run.status, run.path, run.report, run.chat, run.size]),
+    ]);
     if (signature === runsKey) return;
     runsKey = signature;
     const rows = $("run-rows");
     rows.textContent = "";
     $("runs-empty").hidden = lastRuns.length > 0;
-    for (const run of lastRuns) rows.appendChild(runRow(run));
+    for (const run of shown) rows.appendChild(runRow(run));
   } catch (err) { /* optional card */ }
 }
 
+$("btn-all-runs").addEventListener("click", () => {
+  runsExpanded = !runsExpanded;
+  runsKey = "";
+  renderRuns();
+});
+
+$("runs-menu").addEventListener("click", () => {
+  const panel = $("runs-menu-panel");
+  panel.hidden = !panel.hidden;
+  $("runs-menu").setAttribute("aria-expanded", String(!panel.hidden));
+});
+
+document.addEventListener("click", (event) => {
+  if (event.target.closest(".menu-wrap")) return;
+  $("runs-menu-panel").hidden = true;
+  $("runs-menu").setAttribute("aria-expanded", "false");
+});
+
 $("btn-clear-runs").addEventListener("click", async () => {
+  $("runs-menu-panel").hidden = true;
+  $("runs-menu").setAttribute("aria-expanded", "false");
   if (!confirm("Clear the run history? Recordings, reports and screenshots are kept.")) return;
   try {
     const result = await api("/api/runs", { method: "DELETE" });
@@ -1459,6 +1641,20 @@ function showDetails(entry) {
   info.className = "hint";
   info.textContent = `${entry.start}${entry.tz ? ` (${entry.tz})` : ""} · ${entry.status}`;
   body.appendChild(info);
+  if (entry.status === "pending" && !entry.rrule && !entry.repeat) {
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const start = document.createElement("button");
+    start.type = "button";
+    start.className = "primary";
+    start.textContent = "Record now";
+    start.addEventListener("click", () => {
+      dialog.close();
+      recordNow(entry);
+    });
+    actions.appendChild(start);
+    body.appendChild(actions);
+  }
   const runs = lastRuns.filter((run) => run.entry === entry.id);
   if (!runs.length) {
     const empty = document.createElement("p");
@@ -1614,7 +1810,7 @@ $("btn-webhook").addEventListener("click", async () => {
   } catch (err) { toast(err.message, true); }
 });
 
-$("btn-peek").addEventListener("click", () => {
+$("hero-peek").addEventListener("click", () => {
   if (!$("peek-dialog").open) $("peek-dialog").showModal();
   refreshPeek();
 });
@@ -1667,18 +1863,20 @@ document.addEventListener("keydown", (event) => {
   if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.key.toLowerCase() === "n") {
     event.preventDefault();
-    scrollTo($("add-form"));
-    $("f-url").focus();
+    openAddForm();
   } else if (event.key.toLowerCase() === "g") {
+    showTab("calendar");
     view = new Date();
     view.setDate(1);
     renderCalendar(true);
   } else if (event.key === "/") {
     event.preventDefault();
+    showTab("admin");
     $("log-errors").focus();
   }
 });
 
+showTab(localStorage.getItem("zoom-recorder-tab") || "calendar", false);
 if (!$("f-date").value) $("f-date").value = ymd(new Date());
 if (!$("f-time").value) $("f-time").value = nextHalfHour();
 for (const id of ["f-date", "f-time"]) $(id).addEventListener("change", updatePastWarning);

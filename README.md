@@ -200,13 +200,24 @@ python main.py gui                 # http://127.0.0.1:8765, opens the browser
 python main.py gui --port 8800 --no-open
 ```
 
-The page has a month calendar, an add form, the entry table with status and recorded file, Start/Stop runner
-controls, a **Recent runs** card (reports, chat transcripts, inline verify), and a live runner-log pane. Days are
-badged with the **time** of each event on that day, and a repeating event is badged on **every day it will run**
-(the occurrences come from `recurrence.py` via `/api/occurrences`, so the grid and the runner cannot disagree).
-Clicking a day with one event opens it for editing; a day with several scrolls to the entry table.
+The page is one screen for the daily question and tabs for everything else:
 
-Add form:
+- **Hero** — the next recording (or the one running now): title, local time, countdown, platform and the last
+  result for that link, with **Record now**, **Edit** and **Peek** (no `pid`; the runner chip only says
+  running/needed/stopped). When nothing is pending it becomes an **Add event** prompt.
+- **Calendar** tab — month calendar, the **Schedule** table (When/Status/Note/Link/File, with Edit, Duplicate,
+  Details and Remove; **Record now** lives in Details) and the compact add form: Date, Time, Meeting link, Add.
+  `More options` holds platform, note, invitation paste, repeats, timezone, folder, email, registration name and
+  microphone; editing an entry opens them so nothing is hidden.
+- **Runs** tab — the newest 5 of `logs/runs.jsonl` with **All N runs**, Report/Chat/Verify/Show per row, and the
+  destructive clear behind the `⋯` menu.
+- **Settings & rules** tab — settings, teach a dialog, the rule list and the live runner log.
+
+Days are badged with the **time** of each event on that day, and a repeating event is badged on **every day it
+will run** (the occurrences come from `recurrence.py` via `/api/occurrences`, so the grid and the runner cannot
+disagree). Clicking a day with one event opens it for editing; a day with several scrolls to the entry table.
+
+Add form (Date, Time and Meeting link are visible; the rest is under **More options**):
 
 - **Date / Time** — clicking a calendar day fills the date; a fresh page defaults to the next half-hour, and a
   start in the past is flagged (the runner only takes it within `--max-late`). Clicking a day that already has one
@@ -242,11 +253,12 @@ Add form:
   (`--mic` / `--no-mic` on `add` and `edit`). The global `Mic/Aux` device stays muted, so a voice is never in
   the mix twice.
 
-- **Recent runs** card — the newest 20 lines of `logs/runs.jsonl` with status, length, size and file. **Report**
-   and **Chat** open the self-contained artefacts from `logs/reports/` and `<folder>\*_chat.txt`; **Verify** runs
-   ffprobe and shows PASS/FAIL inline; **Show** opens Explorer with the file selected. Every action is restricted to
-   files the run log itself names. **Clear** deletes the history after a confirm (the same as `runs --clear`:
-   recordings, reports and screenshots stay). Nothing clears this card automatically.
+- **Runs** tab — the newest 5 of `logs/runs.jsonl` with status, length, size and file, and **All N runs** to show
+  the newest 20. **Report** and **Chat** open the self-contained artefacts from `logs/reports/` and
+  `<folder>\*_chat.txt`; **Verify** runs ffprobe and shows PASS/FAIL inline; **Show** opens Explorer with the file
+  selected. Every action is restricted to files the run log itself names. **Clear history…** (in the `⋯` menu)
+  deletes the log after a confirm — the same as `runs --clear`: recordings, reports and screenshots stay. Nothing
+  clears this tab automatically.
 - **Rules in `rules.json`** — the file's rules with their scope and labels, and **Disable** removes one (a `.bak`
   copy is written first). A rule learned in the Teach card appears here immediately.
 - **Import feed now / Test webhook** — run the same calendar import as the runner and report how many meetings were

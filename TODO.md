@@ -42,14 +42,14 @@ recording cannot stop the output), so nothing below is waiting on a code change.
 The page's information order is inverted: the 14-field add form owns the first screen, the next recording is a
 timestamp below it, and the admin cards (rules, teach, log) push the page to ~4 300 px. Phases, each shippable:
 
-- [ ] **Phase 1 — hero + compact form.** Next recording as the top card (title, time, countdown, platform, last-run
-      result, Test now/Edit); "Add event" reduced to When + Link + Add with a `More options` disclosure for
-      repeats/timezone/folder/email/name/mic. Removes the ragged two-column row.
-- [ ] **Phase 2 — one job per view.** Tabs `Calendar` (calendar + schedule), `Runs` (capped to 5 + All runs, clear
-      behind an overflow), `Settings & rules` (settings, teach, rules, log). No surface moves further than one
-      click; the daily view fits without scrolling.
-- [ ] **Phase 3 — header polish.** Drop `pid`; show the next event's title instead of only its timestamp; make
-      Start/Stop one stateful control; fold Peek into the hero.
+- [x] **Phase 1 — hero + compact form.** Next recording as the top card (title, time, countdown, platform, last-run
+      result, Record now/Edit/Peek); "Add event" reduced to Date + Time + Link + Add with a `More options`
+      disclosure for platform/note/invite/repeats/timezone/folder/email/name/mic. *(2026-12-29)*
+- [x] **Phase 2 — one job per view.** Tabs `Calendar` (calendar + schedule + compact form), `Runs` (capped to 5 +
+      All runs, clear behind `⋯`), `Settings & rules` (settings, teach, rules, log). The calendar tab fits in
+      900 px at 1280×900. *(2026-12-29)*
+- [x] **Phase 3 — header polish.** Dropped `pid`; the hero shows the next title/time/platform/countdown;
+      Start/Stop is one stateful button; Peek moved into the hero. *(2026-12-29)*
 
 ## Optional
 
