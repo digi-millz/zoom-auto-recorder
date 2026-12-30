@@ -96,6 +96,7 @@ from window_manager import (
     select_browser_window,
     show_window,
     to_zoommtg,
+    window_rect,
 )
 
 import dialogs
@@ -208,6 +209,21 @@ def disk_is_low(path: Path, min_free_gb: float) -> bool:
         return False
     available = free_gb(path)
     return available is not None and available < min_free_gb
+
+
+def finished_exit_code(ok: bool, picture: int | None, tail: int | None) -> int | None:
+    """The exit code a finished recording deserves: ``None`` when it is usable, else ``EXIT_NO_FILE``.
+
+    A file with no video, no audio or no duration is not a recording, and neither is one whose picture is black:
+    both are "no usable file". An unreadable frame (``None``) is *not* a failure — OBS was not asked for one.
+    """
+    if not ok:
+        return EXIT_NO_FILE
+    worst = min((value for value in (picture, tail) if value is not None), default=None)
+    if worst is not None and worst <= postprocess.BLACK_FRAME_LUMA:
+        return EXIT_NO_FILE
+    return None
+
 
 DISK_CHECK_INTERVAL = 30.0
 
@@ -922,6 +938,9 @@ def _record_session(
                 window_source=scene_names["window_source"],
                 audio_source=scene_names["audio_source"],
                 mic=mic,
+                # Zoom's client renders through window capture; a browser page only through display capture.
+                capture=target_platform.capture,
+                rect=window_rect(meeting_window.hwnd),
             )
 
         try:
@@ -1165,9 +1184,12 @@ def _record_session(
                 worst = min(
                     (value for value in (picture, tail) if value is not None), default=None
                 )
-                if not recording.ok:
-                    exit_code = exit_code or EXIT_NO_FILE
-                elif worst is not None and worst <= postprocess.BLACK_FRAME_LUMA:
+                verdict = finished_exit_code(recording.ok, picture, tail)
+                if verdict is not None:
+                    # A black file used to be filed as `done` with exit 0 (2026-12-29: the 19:30 Demio run —
+                    # 131 s of black, streams and audio intact, nothing flagged in the run history).
+                    exit_code = exit_code or verdict
+                if recording.ok and worst is not None and worst <= postprocess.BLACK_FRAME_LUMA:
                     # Valid streams, valid duration, black picture: exactly the file that slipped through on
                     # 2026-11-15 because nothing looked at the frames after the session. The tail is checked
                     # because a meeting that ends leaves OBS pointed at a dead window (measured 2026-11-28).

@@ -1,16 +1,42 @@
 import json
+import os
 import tempfile
 import threading
 import unittest
 from datetime import date, datetime
 from unittest.mock import patch
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import webui
+
+
+class StubObs:
+    """Just enough ObsController for /api/peek: a scene, a screenshot and the record state."""
+
+    def __init__(self, scene: str = "Scene", recording: bool = False) -> None:
+        self.scene = scene
+        self.recording = recording
+
+    def connect(self) -> str:
+        return "33.0.3"
+
+    def close(self) -> None:
+        return None
+
+    def call(self, request):
+        name = type(request).__name__
+        if name == "GetCurrentProgramScene":
+            return SimpleNamespace(getCurrentProgramSceneName=lambda: self.scene)
+        if name == "GetSourceScreenshot":
+            return SimpleNamespace(getImageData=lambda: "iVBORw0KGgo=")
+        if name == "GetRecordStatus":
+            return SimpleNamespace(datain={"outputActive": self.recording})
+        raise AssertionError(f"unexpected OBS request {name}")
 
 
 class WebUiTests(unittest.TestCase):
@@ -732,6 +758,50 @@ class WebUiTests(unittest.TestCase):
             code, body = self.request_error("/api/peek", method="POST", payload={})
         self.assertEqual(code, 503)
         self.assertIn("no obs", body)
+
+    def test_status_shows_a_recording_no_entry_owns(self) -> None:
+        """The hero must not say "nothing scheduled" while OBS is writing a file (measured 2026-12-29)."""
+        folder = self.dir / "rec"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "live.mkv").write_bytes(b"x" * 2_000_000)
+        status, body = self.request("/api/status")
+        self.assertEqual(status, 200)
+        live = json.loads(body)["live_recording"]
+        self.assertEqual(live["file"], "live.mkv")
+        self.assertEqual(live["size_mb"], 2.0)
+
+    def test_status_ignores_an_old_file(self) -> None:
+        folder = self.dir / "rec"
+        folder.mkdir(parents=True, exist_ok=True)
+        stale = folder / "old.mkv"
+        stale.write_bytes(b"x")
+        os.utime(stale, (1_000, 1_000))
+        status, body = self.request("/api/status")
+        self.assertEqual(status, 200)
+        self.assertIsNone(json.loads(body)["live_recording"])
+
+    def test_peek_carries_the_sound_of_the_running_file(self) -> None:
+        """Peek is the "is anything coming in?" check: picture *and* the peak of what OBS is writing."""
+        fake = StubObs(scene="Demio recorder", recording=True)
+        with patch.object(webui, "ObsController", return_value=fake), patch.object(
+            webui.postprocess, "newest_recording", return_value=Path("live.mkv")
+        ), patch.object(webui.postprocess, "audio_snapshot", return_value=(-13.8, b"ID3clip")):
+            status, body = self.request("/api/peek", method="POST", payload={})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["recording"])
+        self.assertEqual(data["audio_db"], -13.8)
+        self.assertEqual(data["audio_file"], "live.mkv")
+        self.assertTrue(data["audio"].startswith("data:audio/mpeg;base64,"))
+
+    def test_peek_says_so_while_nothing_records(self) -> None:
+        fake = StubObs(scene="Demio recorder", recording=False)
+        with patch.object(webui, "ObsController", return_value=fake):
+            status, body = self.request("/api/peek", method="POST", payload={})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertFalse(data["recording"])
+        self.assertEqual(data["audio"], "")
 
 if __name__ == "__main__":
     unittest.main()

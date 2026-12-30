@@ -500,6 +500,8 @@
   </div>
   <p class="hint" id="peek-scene"></p>
   <img id="peek-img" alt="OBS program scene screenshot">
+  <p class="hint" id="peek-audio"></p>
+  <audio id="peek-clip" controls hidden></audio>
   <div class="actions">
     <button type="button" id="peek-refresh">Refresh</button>
   </div>
@@ -627,6 +629,20 @@ function renderHero() {
   const edit = $("hero-edit");
   const add = $("hero-add");
   $("hero-peek").disabled = !snapshot.obs_reachable;
+  if (!entry && snapshot.live_recording) {
+    // A recording OBS is writing that no entry owns — started by hand, or left by a runner that died.
+    const live = snapshot.live_recording;
+    $("hero-eyebrow").textContent = "Recording now";
+    $("hero-title").textContent = live.file;
+    $("hero-when").textContent = `${live.size_mb} MB · not on the schedule`;
+    $("hero-eta").textContent = "";
+    $("hero-eta").hidden = true;
+    $("hero-extra").textContent = " · OBS is writing this file";
+    record.hidden = true;
+    edit.hidden = true;
+    add.hidden = true;
+    return;
+  }
   if (!entry) {
     $("hero-eyebrow").textContent = "Schedule";
     $("hero-title").textContent = "Nothing scheduled";
@@ -1805,13 +1821,37 @@ async function validateForm() {
 
 async function refreshPeek() {
   $("peek-scene").textContent = "taking a screenshot…";
+  $("peek-audio").textContent = "";
+  $("peek-clip").hidden = true;
   try {
     const data = await api("/api/peek", { method: "POST", body: "{}" });
     if (data.image) $("peek-img").src = data.image;
     $("peek-scene").textContent = data.scene ? `program scene: ${data.scene}` : "OBS returned no picture";
+    renderPeekAudio(data);
   } catch (err) {
     $("peek-scene").textContent = err.message;
   }
+}
+
+function renderPeekAudio(data) {
+  const line = $("peek-audio");
+  const player = $("peek-clip");
+  if (!data.recording) {
+    line.textContent = "audio: not recording";
+    return;
+  }
+  if (data.audio) {
+    player.src = data.audio;
+    player.hidden = false;
+  }
+  const file = data.audio_file || "no file yet";
+  if (data.audio_db === null || data.audio_db === undefined) {
+    line.textContent = `audio: unreadable — ${file}`;
+    return;
+  }
+  const silent = data.audio_db <= -60;
+  line.textContent = `audio: ${data.audio_db.toFixed(1)} dB peak in the last 5 s${silent ? " (silent)" : ""} — ${file}`;
+  line.classList.toggle("error", silent);
 }
 
 $("banner-close").addEventListener("click", clearError);

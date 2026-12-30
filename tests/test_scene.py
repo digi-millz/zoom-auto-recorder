@@ -26,7 +26,14 @@ class FakeOBS:
         self.audio_inputs = set(audio_inputs)
         self.muted: dict[str, bool] = {}
         self.enabled: dict[tuple[str, int], bool] = {}
+        self.settings: dict[str, dict] = {}
         self.live_scene: str | None = None
+        # The shapes OBS 33.0.3 reports for monitor_capture: an opaque id plus a name that embeds geometry.
+        self.monitors: list[dict] = [
+            {"itemName": "[Select a display to capture]", "itemValue": "DUMMY"},
+            {"itemName": "DELL E2414H: 1920x1080 @ 0,0 (Primary Monitor)", "itemValue": "MON-PRIMARY"},
+            {"itemName": "DELL S2415H: 1920x1080 @ -828,-1080", "itemValue": "MON-ABOVE"},
+        ]
 
     def __call__(self, request):
         name = type(request).__name__
@@ -55,6 +62,15 @@ class FakeOBS:
             self.items.setdefault(payload["sceneName"], []).append(payload["inputName"])
             return FakeResponse()
         if name == "SetInputSettings":
+            self.settings.setdefault(payload["inputName"], {}).update(payload["inputSettings"])
+            return FakeResponse()
+        if name == "GetInputPropertiesListPropertyItems":
+            return FakeResponse({"propertyItems": list(self.monitors)})
+        if name == "RemoveInput":
+            self.inputs.pop(payload["inputName"], None)
+            for sources in self.items.values():
+                if payload["inputName"] in sources:
+                    sources.remove(payload["inputName"])
             return FakeResponse()
         if name == "GetSceneItemList":
             return FakeResponse(
@@ -295,7 +311,80 @@ class BrowserSceneTests(unittest.TestCase):
 
     def test_prepare_creates_the_browser_scene_and_source(self) -> None:
         obsserver = FakeOBS()
-        scene.prepare(obsserver, self.BROWSE, exe="chrome.exe", **scene.names(platforms.MEET))
+        scene.prepare(
+            obsserver, self.BROWSE, exe="chrome.exe",
+            capture=platforms.CAPTURE_DISPLAY, rect=(0, 0, 1920, 1080), **scene.names(platforms.MEET),
+        )
         self.assertIn("Google Meet recorder", obsserver.scenes)
-        self.assertIn("Google Meet window", obsserver.inputs)
-        self.assertIn("Google Meet audio", obsserver.inputs)
+        self.assertIn("Google Meet display", obsserver.inputs)
+        self.assertNotIn("Google Meet audio", obsserver.inputs, "the application capture is silent on Chromium")
+
+
+class MonitorChoiceTests(unittest.TestCase):
+    MONITORS = [
+        {"itemName": "[Select a display to capture]", "itemValue": "DUMMY"},
+        {"itemName": "DELL E2414H: 1920x1080 @ 0,0 (Primary Monitor)", "itemValue": "MON-PRIMARY"},
+        {"itemName": "DELL S2415H: 1920x1080 @ -828,-1080", "itemValue": "MON-ABOVE"},
+    ]
+
+    def test_the_monitor_under_the_window_wins(self) -> None:
+        self.assertEqual(scene.monitor_choice(self.MONITORS, (100, 100, 900, 700)), "MON-PRIMARY")
+        self.assertEqual(scene.monitor_choice(self.MONITORS, (-800, -1000, 0, -200)), "MON-ABOVE")
+
+    def test_a_window_on_no_known_monitor_falls_back_to_primary(self) -> None:
+        self.assertEqual(scene.monitor_choice(self.MONITORS, (5000, 5000, 6000, 6000)), "MON-PRIMARY")
+        self.assertEqual(scene.monitor_choice(self.MONITORS), "MON-PRIMARY")
+
+    def test_the_placeholder_and_an_empty_list_choose_nothing(self) -> None:
+        self.assertIsNone(scene.monitor_choice(self.MONITORS[:1]))
+        self.assertIsNone(scene.monitor_choice([]))
+
+
+class DisplayCaptureTests(unittest.TestCase):
+    """Chromium windows record black through every window-capture method (2026-12-29), so a browser session
+    captures the monitor its window is maximised on."""
+
+    BROWSE = WindowInfo(
+        hwnd=0x2222, pid=4321, title="Demio - webinar",
+        cls="Chrome_WidgetWin_1", visible=True, width=1920, height=1040,
+    )
+
+    def test_a_browser_session_captures_the_display(self) -> None:
+        obsserver = FakeOBS()
+        scene.prepare(
+            obsserver, self.BROWSE, exe="msedge.exe",
+            capture=platforms.CAPTURE_DISPLAY, rect=(0, 0, 1920, 1080),
+        )
+        self.assertEqual(obsserver.inputs[scene.WINDOW_SOURCE], scene.MONITOR_KIND)
+        self.assertEqual(obsserver.settings[scene.WINDOW_SOURCE]["monitor_id"], "MON-PRIMARY")
+        self.assertNotIn("window", obsserver.settings[scene.WINDOW_SOURCE])
+
+    def test_a_browser_page_is_heard_through_the_desktop_device(self) -> None:
+        # Measured 2026-12-29: "Demio audio" (wasapi_process_output_capture on the Edge window) read -91 dB while
+        # the same minute of the desktop device held -13.5 dB. The microphone global stays muted either way.
+        obsserver = FakeOBS()
+        obsserver.muted["Desktop Audio"] = True  # left muted by an earlier Zoom run
+        result = scene.prepare(
+            obsserver, self.BROWSE, exe="msedge.exe", capture=platforms.CAPTURE_DISPLAY,
+            rect=(0, 0, 1920, 1080), **scene.names(platforms.DEMIO),
+        )
+        self.assertFalse(obsserver.muted["Desktop Audio"], "the page's audio is the desktop device")
+        self.assertTrue(obsserver.muted["Mic/Aux"])
+        self.assertEqual(result["audio_source"], scene.DESKTOP_AUDIO)
+
+    def test_a_browser_picture_source_is_never_a_window_capture(self) -> None:
+        # OBS applies RemoveInput ~2 s late, so a removed source cannot be recreated under the same name; the
+        # browser picture source has a name of its own.
+        obsserver = FakeOBS()
+        obsserver.inputs["Google Meet window"] = scene.WINDOW_KIND  # left behind by the first, black attempt
+        scene.prepare(
+            obsserver, self.BROWSE, exe="msedge.exe", capture=platforms.CAPTURE_DISPLAY,
+            rect=(0, 0, 1920, 1080), **scene.names(platforms.MEET),
+        )
+        self.assertEqual(obsserver.inputs["Google Meet display"], scene.MONITOR_KIND)
+
+    def test_zoom_keeps_the_window_capture(self) -> None:
+        obsserver = FakeOBS()
+        scene.prepare(obsserver, WINDOW)
+        self.assertEqual(obsserver.inputs[scene.WINDOW_SOURCE], scene.WINDOW_KIND)
+        self.assertNotIn("monitor_id", obsserver.settings.get(scene.WINDOW_SOURCE, {}))

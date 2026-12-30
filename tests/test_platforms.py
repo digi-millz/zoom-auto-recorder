@@ -7,6 +7,16 @@ import unittest
 import platforms
 
 
+class CaptureKindTests(unittest.TestCase):
+    def test_a_browser_page_is_captured_from_the_display(self):
+        for platform in (platforms.DEMIO, platforms.MEET):
+            with self.subTest(platform=platform.id):
+                self.assertEqual(platform.capture, platforms.CAPTURE_DISPLAY)
+
+    def test_zoom_is_captured_from_its_window(self):
+        self.assertEqual(platforms.ZOOM.capture, platforms.CAPTURE_WINDOW)
+
+
 class DetectionTests(unittest.TestCase):
     def test_zoom_links_of_every_shape(self):
         for url in (

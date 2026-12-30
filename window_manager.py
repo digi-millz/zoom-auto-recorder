@@ -495,6 +495,15 @@ def is_minimized(hwnd: int) -> bool:
     return bool(_user32.IsIconic(hwnd))
 
 
+def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Screen-pixel ``(left, top, right, bottom)`` of *hwnd*, or ``None`` when Windows cannot say."""
+    _require_windows()
+    rect = wintypes.RECT()
+    if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+
+
 def restore_window(hwnd: int) -> bool:
     """Un-minimise *hwnd* without touching a maximised window. Returns whether it was minimised."""
     if not is_minimized(hwnd):

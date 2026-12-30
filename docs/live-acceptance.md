@@ -69,16 +69,20 @@ message; and a message in `<recordings folder>\<stamp>_chat.txt`. A second meeti
 produce **no** open click. If the log says `chat: no chat panel …` or `does not show its composer`, run
 `main.py inspect --url …` in that meeting and put the real labels into `rules.json` → `"chat"`.
 
-## 7. Browser platform — one Demio or one Google Meet session (NOT YET RUN)
+## 7. Browser platform — one Demio or one Google Meet session (partly run 2026-12-29)
 
-The adapter exists and is unit-tested, but no real webinar has been recorded with it. Do this before trusting a
-scheduled browser entry:
+What is proven: a real Demio webinar recorded end to end on 2026-12-29 (412.999 s, audio + picture, `verify` PASS,
+luma 255 at middle and tail) once the picture came from the display — that page showed no join control, so the
+located join click and every registration wall are still unmeasured. Run this before trusting a scheduled browser
+entry:
 
 ```powershell
 .venv\Scripts\python.exe main.py probe --url "<demio unique join link or meet link>" --auto-accept --observe 20
 ```
 
 Expect: Edge/Chrome opens in its own `--app` window under `%LOCALAPPDATA%\zoom-recorder\browser\<platform>`, the
+recorded picture is the page (the capture is a `monitor_capture` of the display holding that maximised window —
+window capture renders Chromium black at every method, `docs/spikes.md` 2026-12-29), the
 log shows the located click (`Join Room` / `Join now` / `Turn off microphone`) with `click verified`, and the
 command closes that browser on exit. For a **registration wall** (a page asking for name/email before the join),
 run the same probe with `--name "First Last" --email you@example.com` and expect a located click on each field,

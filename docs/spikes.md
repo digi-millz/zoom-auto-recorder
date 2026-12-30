@@ -327,3 +327,43 @@ negotiated by the browser watcher, never by the Zoom client path:
   window selected over the bubble, browser closed with no leftover processes. No registration wall appeared.
 - Still unmeasured: a real Demio/Meet registration wall, and a recorded webinar (WebRTC capture + per-process
   audio). `docs/live-acceptance.md` §7.
+
+## 2026-12-29 — a Demio webinar recorded black; the picture comes from the display
+
+Entry `0bbaee7b` (19:30) joined fine and produced a 131 s file with audio and **every frame black**: the runner log
+reads `capture is black (max luminance 0, streak 1)` at 19:30:13, 19:31:13, 19:32:14, then the 3-check guard
+stopped it and the entry ended **done** with `the finished file is black … tail 0`.
+
+Measured on a throwaway Edge window showing a white page, OBS 33.0.3, probe scene live, luma = brightest pixel:
+
+| window_capture method | 3 (WGC) | 2 (DXGI) | 1 (BitBlt) | 0 (auto) |
+| --- | --- | --- | --- | --- |
+| Edge `Chrome_WidgetWin_1` | 0 | 0 | 0 | 0 |
+
+Same OBS, same session: a `color_source` reads 105 and Zoom's windows had always rendered at 2/1, so this is about
+Chromium, not about the session (unlocked: `OpenInputDesktop` returned a handle) or OBS rendering. `monitor_capture`
+on the primary display reads **255**.
+
+Fixes measured live afterwards: `Platform.capture` (`window` for Zoom, `display` for Demio/Meet), the monitor chosen
+from OBS's `monitor_id` property list by the window's screen rect (`window_manager.window_rect`), and the browser
+picture source renamed to `<platform> display` — because `RemoveInput`/`RemoveScene` return `true` but only apply
+about **2 s later**, so the remove-then-recreate that a kind change needs was rejected with `CreateInput: {}`.
+
+The same evening's webinar was then recorded by hand on that display capture: 412.999 s, 12.5 MB, one video stream,
+one audio stream, `verify` PASS, luma 255 at both the middle (206 s) and the tail (411 s).
+
+Not covered by this: a page that shows a join control (the 19:30 page was already inside the webinar pre-show; the
+watcher logged `25s … without a join/mute control`), Google Meet, and registration walls.
+
+The same session showed the audio counterpart. With the page audibly playing, `Demio audio`
+(`wasapi_process_output_capture` on the Edge window) recorded **-91.0 dB** — digital silence — while `Desktop Audio`
+for the same minutes held **max -13.5 dB**. A `volumedetect` of the file so far is the proof:
+
+| window | mean | max |
+| --- | --- | --- |
+| 292–305 s (application capture only) | -91.0 dB | -91.0 dB |
+| the desktop-device stretch before it | -40.6 dB | -13.5 dB |
+
+So a browser session's audio comes from the desktop device: `scene.prepare` creates no `<platform> audio` source for
+`CAPTURE_DISPLAY`, mutes only `Mic/Aux` and actively unmutes `Desktop Audio` (a previous Zoom run leaves it muted).
+The cost is that any other sound the machine plays during a browser session is in the mix.

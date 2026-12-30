@@ -90,12 +90,20 @@ the road.
   A field that misses twice is a `needs_attention`, not a retry loop, and the submit button is not considered until
   every field the page asks for is verified. Google's sign-in wall is deliberately out of scope (it needs a
   password); the dedicated profile is the place to sign in once.
+- **Chromium renders black through every OBS window-capture method** (measured 2026-12-29: Edge + OBS 33.0.3, luma
+  0 at methods 0/1/2/3, while Zoom's windows render at 1/2). A browser session therefore captures the **display**
+  (`Platform.capture == CAPTURE_DISPLAY`: `monitor_capture` pointed at the display holding the maximised window);
+  its picture source is named `<platform> display`, never `<platform> window`. Related trap on the same build:
+  `RemoveInput`/`RemoveScene` return true but apply about 2 s later, so a remove-then-recreate of a source with the
+  same name is rejected with `{}` — a rebuilt source needs a new name. Chromium's **audio** application capture is
+  silent on the same build (measured 2026-12-29: `wasapi_process_output_capture` on the Edge window -91 dB while the
+  same minute of `Desktop Audio` held -13.5 dB), so a browser session is heard through OBS's desktop device:
+  `scene.prepare` unmutes `Desktop Audio` and mutes only `Mic/Aux` — which also means whatever else the machine
+  plays during a browser session lands in the mix.
 - Browser platforms (Demio, Google Meet) are found **by profile, not by title**: Chrome and Edge share the class
   `Chrome_WidgetWin_1`, so `iter_profile_windows` matches the `--user-data-dir` in the process command line and
   only ever returns the recorder's own window. The profile lives under `%LOCALAPPDATA%\zoom-recorder\browser\` and
   is closed when the session ends (WM_CLOSE, then terminate) — a rehearsal must not leave a Chrome window behind.
-  Browser session audio is OBS's per-process capture of that profile's process tree; if a file is silent, the
-  fallback is unmuting `Desktop Audio`.
 - Edge's first-run **"We are now syncing your browsing data…" flyout is its own top-level window** and it steals
   the foreground: a click into a form field lost its keystrokes to the flyout (measured 2026-12-29, typing never
   landed). `browser.command` carries `--disable-sync`/`--disable-background-networking`/`--disable-features=

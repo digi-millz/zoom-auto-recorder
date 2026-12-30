@@ -150,6 +150,44 @@ class PictureCheckTests(unittest.TestCase):
         self.assertLessEqual(tail, postprocess.BLACK_FRAME_LUMA)
 
 
+class AudioSnapshotTests(unittest.TestCase):
+    def test_volumedetect_output_is_parsed(self) -> None:
+        text = "[Parsed_volumedetect_0 @ 0x1] mean_volume: -31.6 dB\n[Parsed_volumedetect_0 @ 0x1] max_volume: -12.4 dB\n"
+        self.assertEqual(postprocess.parse_max_volume(text), -12.4)
+
+    def test_digital_silence_comes_back_as_a_number(self) -> None:
+        # ffmpeg prints "-inf dB" for an all-zero track; JSON and comparisons need a number.
+        self.assertEqual(
+            postprocess.parse_max_volume("max_volume: -inf dB"), postprocess._SILENT_DB
+        )
+
+    def test_missing_volume_line_is_unknown(self) -> None:
+        self.assertIsNone(postprocess.parse_max_volume(""))
+        self.assertIsNone(postprocess.parse_max_volume("Output file is empty, nothing was encoded"))
+
+    def test_the_newest_media_file_in_the_folder_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            now = 1_000_000.0
+            (folder / "old.mkv").write_bytes(b"x")
+            os.utime(folder / "old.mkv", (now - 5_000, now - 5_000))
+            (folder / "notes.json").write_text("{}", encoding="utf-8")
+            os.utime(folder / "notes.json", (now, now))
+            (folder / "live.mkv").write_bytes(b"x")
+            os.utime(folder / "live.mkv", (now - 3, now - 3))
+            self.assertEqual(postprocess.newest_recording(folder, now=now), folder / "live.mkv")
+
+    def test_a_stale_file_is_not_a_running_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "old.mkv").write_bytes(b"x")
+            os.utime(folder / "old.mkv", (1_000, 1_000))
+            self.assertIsNone(postprocess.newest_recording(folder, now=1_000_000.0))
+
+    def test_a_missing_folder_is_not_an_error(self) -> None:
+        self.assertIsNone(postprocess.newest_recording(Path("no/such/folder")))
+
+
 class ProbeParsingTests(unittest.TestCase):
     def test_reads_duration_and_stream_kinds(self) -> None:
         payload = (

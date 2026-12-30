@@ -263,8 +263,11 @@ Add form (Date, Time and Meeting link are visible; the rest is under **More opti
   copy is written first). A rule learned in the Teach card appears here immediately.
 - **Import feed now / Test webhook** — run the same calendar import as the runner and report how many meetings were
   added (the last import time is shown under Settings), and deliver one test notification to the configured webhook.
-- **Peek** — one screenshot of OBS's program scene, for "is the capture black?" without opening OBS. It uses the
-  OBS password from `OBS_PASSWORD` or `gui --obs-password`.
+- **Peek** — one screenshot of OBS's program scene, for "is the capture black?" without opening OBS, **plus the
+  sound of the file being written**: the peak level of its last 5 s (red `(silent)` at or below -60 dBFS) and a 5 s
+  clip you can play in the dialog. obs-websocket has no level API (`GetInputAudioLevels` is rejected on 33.0.3), so
+  both come from the recording itself; the call takes about a second. It uses the OBS password from `OBS_PASSWORD`
+  or `gui --obs-password`.
 - **Runner log** — follow, an **errors only** filter, pause/resume, **Latest**, and **Download**.
 - **Entry details** — per-entry run history with the same report/verify/show actions.
 - Keyboard: `n` focuses a new event, `g` jumps to today, `/` focuses the log filter, `Esc` cancels an edit; leaving
@@ -485,7 +488,7 @@ and restores the previous value on exit.
 | 4 | no Zoom meeting window within `--join-timeout` |
 | 5 | `StartRecord` was rejected or never confirmed |
 | 6 | OBS's socket dropped during recording. A single-shot `record` exits; the runner relaunches OBS and resumes into a "part 2", and the mkv written so far is playable |
-| 7 | no recording file was found or it is empty (check OBS/log) |
+| 7 | no usable recording file — missing, empty, or a black picture (check OBS/log) |
 | 8 | not enough free disk space (`--min-free-gb`) |
 | 9 | the Windows session is locked — the capture would be black; the entry stays pending |
 
@@ -543,13 +546,17 @@ Run these once on the target machine; they cannot be automated here.
 ## Limitations
 
 - Windows only; no macOS/Linux support.
-- **Browser platforms are not live-verified yet.** Demio and Google Meet are captured from a Chromium window
-  (`Chrome_WidgetWin_1`) opened with `--app` in a dedicated profile, and joined by clicking a located label from
-  `rules.json` (`Join now`, `Ask to join`, `Join Room`, …) with a verification read. No real Demio or Meet session
-  has been recorded with this adapter, so treat a first run as a rehearsal: `main.py probe --url <link>` opens the
-  page in the same profile and reports what it would click. A page with no join control raises `needs_attention`
-  instead of being recorded silently. Per-process audio is Chrome's process tree — if a file turns out silent,
-  unmute OBS's `Desktop Audio`.
+- **A browser page is captured from its display, not its window.** Chromium renders **black** through every OBS
+  window-capture method (measured 2026-12-29, Edge + OBS 33.0.3: luma 0 at methods 0/1/2/3, while Zoom's own
+  windows render at 1/2), so a Demio or Google Meet session points a `monitor_capture` at the display holding the
+  `--app` window, which the session maximises. Audio comes from OBS's **desktop** device (unmuted for the session;
+  `Mic/Aux` stays muted): Chromium's OBS application capture measured digital silence on the same build (2026-12-29,
+  -91 dB against -13.5 dB on the same minute of the desktop device), so other sounds the machine makes during a
+  browser session are in the mix too. Joining is by a located label from `rules.json` (`Join now`, `Ask to join`,
+  `Join Room`, …) with a verification read; a page with no join control raises `needs_attention` instead of being
+  recorded silently. One real Demio webinar has been recorded this way (2026-12-29, 6:52, `verify` PASS); join
+  clicks on a page that shows one, and the Meet adapter, are still unmeasured — `main.py probe --url <link>`
+  reports what it would click before you trust a scheduled entry.
 - Chat transcription (`rules.json → chat`) is Zoom's toolbar OCR only; a browser page's chat is not captured.
 - A registration wall on a browser page is filled (name/email, each verified) and submitted only when every field
   took its value; labels are `rules.json` → `"registration"`. Google's sign-in wall is not automated — it needs a

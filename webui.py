@@ -7,6 +7,7 @@ JSON API; everything goes through the same ``schedule.json`` the CLI uses.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -232,12 +233,18 @@ def reveal_file(state: UiState, raw: str) -> Path:
 
 
 def peek_payload(state: UiState) -> dict:
-    """One PNG of OBS's program scene, for the "is the capture black?" check."""
+    """One frame of OBS's program scene **and** what the file sounds like now.
+
+    The picture answers "is the capture black?"; the audio answers the other half — OBS has no level API over
+    obs-websocket (``GetInputAudioLevels`` is rejected on 33.0.3), so the peak comes from the recording itself,
+    together with a short clip the page can play. Both read only the tail of the file OBS is writing.
+    """
     from obswebsocket import requests
 
     controller = ObsController(ObsConfig(port=state.obs_port, password=state.obs_password))
     image = ""
     scene = ""
+    recording = False
     try:
         controller.connect()
         scene = controller.call(requests.GetCurrentProgramScene()).getCurrentProgramSceneName()
@@ -245,11 +252,23 @@ def peek_payload(state: UiState) -> dict:
             requests.GetSourceScreenshot(sourceName=scene, imageFormat="png")
         )
         image = str(shot.getImageData() or "")
+        recording = bool(controller.call(requests.GetRecordStatus()).datain.get("outputActive"))
     finally:
         controller.close()
     if image and not image.startswith("data:"):
         image = "data:image/png;base64," + image
-    return {"scene": scene, "image": image}
+    payload = {"scene": scene, "image": image, "recording": recording, "audio_file": "", "audio_db": None, "audio": ""}
+    if recording:
+        store = ScheduleStore(state.schedule_path)
+        target = postprocess.newest_recording(output_dir_for(state, store))
+        if target is not None:
+            peak, clip = postprocess.audio_snapshot(target)
+            payload.update(
+                audio_file=target.name,
+                audio_db=peak,
+                audio="data:audio/mpeg;base64," + base64.b64encode(clip).decode("ascii") if clip else "",
+            )
+    return payload
 
 
 def invite_payload(text: str) -> dict:
@@ -381,6 +400,22 @@ def record_now(state: UiState, entry_id: str) -> dict:
     return {"entry": entry.to_dict(), "pid": pid}
 
 
+def live_recording_payload(folder: Path, max_age: float = 30.0) -> dict | None:
+    """A media file written in the last *max_age* s — the hero's only way to see a recording no entry owns.
+
+    OBS has no "what are you writing" request while the output is open (``outputPath`` arrives with the stop), so
+    the folder is the evidence: a file still growing is a recording in progress, whatever started it.
+    """
+    target = postprocess.newest_recording(folder, max_age=max_age)
+    if target is None:
+        return None
+    try:
+        size = target.stat().st_size
+    except OSError:
+        return None
+    return {"file": target.name, "size_mb": round(size / 1_000_000, 1), "path": str(target)}
+
+
 def status_payload(state: UiState) -> dict:
     store = ScheduleStore(state.schedule_path)
     pending = store.pending()
@@ -393,9 +428,11 @@ def status_payload(state: UiState) -> dict:
     running = next(
         (entry_view(entry) for entry in store.entries if entry.status == "running"), None
     )
+    folder = output_dir_for(state, store)
     return {
         "schedule": str(store.path),
-        "output_dir": str(output_dir_for(state, store)),
+        "output_dir": str(folder),
+        "live_recording": live_recording_payload(folder),
         "default_output_dir": str(state.output_dir),
         "default_tz": DEFAULT_TZ,
         "default_email": default_email(state, store),

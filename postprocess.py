@@ -14,6 +14,7 @@ import logging
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -250,6 +251,98 @@ def sample_luma(path: Path, at: float | None = None) -> int | None:
     except Exception as exc:  # noqa: BLE001 - a diagnostic must never fail a recording
         log.debug("could not read the sampled frame: %s", exc)
         return None
+
+
+_VOLUME_RE = re.compile(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB")
+
+MEDIA_SUFFIXES = (".mkv", ".mp4", ".flv", ".mov", ".ts")
+
+# A file still being written has no duration in its header; its last audio timestamp is the only end there is.
+_SILENT_DB = -120.0
+
+
+def parse_max_volume(text: str) -> float | None:
+    """Peak level ``ffmpeg -af volumedetect`` printed, or ``None`` when it printed none.
+
+    ``-inf`` (digital silence) comes back as :data:`_SILENT_DB` so the value survives JSON and comparisons.
+    """
+    found = _VOLUME_RE.findall(text or "")
+    if not found:
+        return None
+    value = found[-1].lower()
+    return _SILENT_DB if value.endswith("inf") else float(value)
+
+
+def newest_recording(folder: Path, max_age: float = 120.0, now: float | None = None) -> Path | None:
+    """The file OBS is writing right now: the newest media file in *folder*, if it was touched in *max_age* s."""
+    try:
+        entries = [entry for entry in Path(folder).iterdir() if entry.suffix.lower() in MEDIA_SUFFIXES]
+    except OSError:
+        return None
+    if not entries:
+        return None
+    newest = max(entries, key=lambda entry: entry.stat().st_mtime)
+    age = (time.time() if now is None else now) - newest.stat().st_mtime
+    return newest if age <= max_age else None
+
+
+def audio_end(path: Path, ffprobe: str | None = None) -> float | None:
+    """Timestamp of the last audio packet — the only duration a file still being written has."""
+    binary = ffprobe or shutil.which("ffprobe")
+    if binary is None:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.debug("could not read the audio end of %s: %s", path, exc)
+        return None
+    stamps = [line.strip().rstrip(",") for line in (result.stdout or "").splitlines() if line.strip()]
+    for stamp in reversed(stamps):
+        try:
+            return float(stamp)
+        except ValueError:
+            continue
+    return None
+
+
+def audio_snapshot(
+    path: Path, seconds: float = 5.0, ffmpeg: str | None = None, ffprobe: str | None = None
+) -> tuple[float | None, bytes | None]:
+    """Peak level and a playable mp3 of the last *seconds* of *path* — what a recording sounds like now.
+
+    The clip is what makes "is the voice in the file?" answerable by ear; the peak answers it at a glance.
+    Both read only the tail, so a file still being written is fine (measured 2026-12-29: 0.1 s and 0.2 s on a
+    12-minute mkv).
+    """
+    binary = ffmpeg or shutil.which("ffmpeg")
+    path = Path(path)
+    end = audio_end(path, ffprobe)
+    if binary is None or end is None:
+        return None, None
+    start = max(end - seconds - 1.0, 0.0)
+
+    def run(extra: list[str], *, quiet: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [binary, "-hide_banner", "-v", "error" if quiet else "info",
+             "-ss", f"{start:.1f}", "-i", str(path), "-t", f"{seconds:.1f}"] + extra,
+            capture_output=True, timeout=120, check=False,
+        )
+
+    try:
+        # volumedetect prints its report at info level, so this one must not be quiet.
+        peak_run = run(["-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"], quiet=False)
+        clip_run = run(["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "-"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.debug("could not take an audio snapshot of %s: %s", path, exc)
+        return None, None
+    peak = parse_max_volume((peak_run.stderr or b"").decode("utf-8", "replace"))
+    clip = clip_run.stdout if clip_run.returncode == 0 and clip_run.stdout else None
+    return peak, clip
+
 
 def finalize(
     source: Path,

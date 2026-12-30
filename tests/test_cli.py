@@ -478,6 +478,24 @@ class WaitingRoomTimeoutTests(unittest.TestCase):
         self.assertFalse(cli.waiting_room_expired(None, 99999.0, 60.0))
 
 
+class FinishedVerdictTests(unittest.TestCase):
+    """A finished recording that cannot be watched must not end the entry as `done` (measured 2026-12-29: 131 s of
+    black picture with valid streams, filed as done, exit 0)."""
+
+    def test_a_good_recording_passes(self):
+        self.assertIsNone(cli.finished_exit_code(True, 255, 255))
+
+    def test_an_unknown_frame_is_not_a_failure(self):
+        self.assertIsNone(cli.finished_exit_code(True, None, None))
+
+    def test_a_black_picture_makes_the_file_unusable(self):
+        self.assertEqual(cli.finished_exit_code(True, 255, 0), cli.EXIT_NO_FILE)
+        self.assertEqual(cli.finished_exit_code(True, 3, 255), cli.EXIT_NO_FILE)
+
+    def test_a_file_without_streams_is_unusable_whatever_its_frames(self):
+        self.assertEqual(cli.finished_exit_code(False, 255, 255), cli.EXIT_NO_FILE)
+
+
 class DiskGuardTests(unittest.TestCase):
     def test_unlimited_threshold_is_never_low(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

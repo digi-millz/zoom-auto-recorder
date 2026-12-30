@@ -23,6 +23,12 @@ BROWSER_WINDOW_CLASSES = frozenset({"Chrome_WidgetWin_1", "Chrome_WidgetWin_0"})
 CLIENT = "client"
 BROWSER = "browser"
 
+# How OBS gets a picture of the meeting. Zoom's client windows render through DXGI/BitBlt window capture;
+# Chromium windows render black through *every* window-capture method (measured on Edge + OBS 33.0.3,
+# 2026-12-29: luma 0 at methods 0/1/2/3), so a browser session captures the monitor the window is maximised on.
+CAPTURE_WINDOW = "window"
+CAPTURE_DISPLAY = "display"
+
 
 @dataclass(frozen=True)
 class Platform:
@@ -36,6 +42,7 @@ class Platform:
     scope: str  # rule scope of the live window (rules.json)
     chat: bool  # Zoom's toolbar chat OCR — a page's chat is not captured by that logic
     email_prompt: bool  # Zoom's "Enter your email and name" prejoin field
+    capture: str = CAPTURE_WINDOW  # how OBS captures this platform's window
     process_names: tuple[str, ...] = ()
     primary_classes: frozenset[str] = frozenset()
     secondary_classes: frozenset[str] = frozenset()
@@ -78,6 +85,7 @@ DEMIO = Platform(
     scope="browser",
     chat=False,
     email_prompt=False,
+    capture=CAPTURE_DISPLAY,
 )
 
 MEET = Platform(
@@ -89,6 +97,7 @@ MEET = Platform(
     scope="browser",
     chat=False,
     email_prompt=False,
+    capture=CAPTURE_DISPLAY,
 )
 
 PLATFORMS = (ZOOM, DEMIO, MEET)

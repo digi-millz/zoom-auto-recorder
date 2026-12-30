@@ -117,6 +117,22 @@ timestamp below it, and the admin cards (rules, teach, log) push the page to ~4 
       silently clamped to `duration/2`, so an 80 s black tail after 89 bright minutes read 255 at every
       timestamp. Timestamps are now honoured (one second of headroom), `cli` samples the middle and the last 2 s
       and raises `needs_attention` if either is black, and `launch_obs` defaults to *not* recording.
+- [x] A browser page is recorded from its **display**, not its window (2026-12-29): Chromium renders black through
+      every OBS window-capture method (measured, Edge + 33.0.3: luma 0 at 0/1/2/3, while Zoom renders at 1/2), so
+      `Platform.capture` picks `monitor_capture` for Demio/Meet, aimed at the display holding the maximised window
+      (`scene.monitor_choice`, `window_manager.window_rect`), under its own source name. Its **audio** comes from
+      OBS's desktop device too: the application capture of the Edge window measured -91 dB while the same minute of
+      `Desktop Audio` held -13.5 dB, so `prepare` now unmutes `Desktop Audio` and mutes only `Mic/Aux` for a browser
+      session. One real Demio webinar then recorded end to end: 412.999 s, audio + picture, `verify` PASS, luma 255
+      at middle and tail.
+- [x] Peek answers both halves (2026-12-29): the program-scene screenshot, plus the peak level of the last 5 s of the
+      file OBS is writing (red `(silent)` when it is at or below -60 dBFS) and a playable 5 s mp3 clip
+      (`postprocess.audio_snapshot`, `/api/peek`). obs-websocket exposes no audio levels — `GetInputAudioLevels` is
+      rejected on 33.0.3 — so the numbers and the clip come from the recording itself (measured: 0.9 s per call).
+- [x] A black finished file is no longer filed as `done` with exit 0 (2026-12-29): `cli.finished_exit_code` maps a
+      black middle **or** tail — and a file without streams — to exit 7, so the entry ends `failed` and the
+      `needs_attention` alarm fires. Proven on a generated black clip (luma 0 → 7) and on the good file (`None`);
+      the 19:30 Demio run that exposed it (131 s of black, `done`) had its file deleted.
 
 ## Verification notes
 
